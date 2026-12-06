@@ -191,7 +191,9 @@ CONDENSE_PROMPT = PromptTemplate(
     "Câu hỏi cuối: {question}\n"
     "Câu hỏi độc lập:"
 )
-_CITATION_TAGS = re.compile(r"\[(?:#?[0-9a-fA-F]{6,32}|\d{1,2}(?::\s*[a-zđ]\d?)?)\]")
+_CITATION_TAGS = re.compile(
+    r"\[(?:#?[0-9a-fA-F]{6,32}|\d{1,2}(?::\s*(?:\d+[a-zđ]?(?:\.\s*[a-zđ]\d?)?|[a-zđ]\d?))?)\]"
+)
 MAX_REWRITE_CHARS = 400
 
 

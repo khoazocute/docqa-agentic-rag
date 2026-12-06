@@ -123,12 +123,16 @@ def source_fields(label: str | None) -> dict:
     }
 
 
-_CITATION_RUN_RE = re.compile(r"(?:\[\d{1,2}(?::\s*[a-zđ]\d?)?\])+")
-_ONE_CITATION_RE = re.compile(r"\[(\d{1,2})(?::\s*([a-zđ]\d?))?\]")
+# "[2]", "[2:a]" (point of the source's clause), "[2:3]" (clause 3), "[2:1.a]" (point a, clause 1).
+_CITE_TAIL = r"(?::\s*(?:\d+[a-zđ]?(?:\.\s*[a-zđ]\d?)?|[a-zđ]\d?))?"
+_CITATION_RUN_RE = re.compile(r"(?:\[\d{1,2}" + _CITE_TAIL + r"\])+")
+_ONE_CITATION_RE = re.compile(
+    r"\[(\d{1,2})(?::\s*(?:(\d+[a-zđ]?)(?:\.\s*([a-zđ]\d?))?|([a-zđ]\d?)))?\]"
+)
 
 
 def render_citations(answer: str, sources: list[dict], template: str = "[{}]") -> str:
-    """Replace "[2]" / "[2:a]" with legal citations ("[Điều 63, Khoản 2, Điểm a]").
+    """Replace "[2]", "[2:a]", "[2:3]", "[2:1.a]" with legal citations ("Điều 70, Khoản 1, Điểm a").
 
     ``sources`` are API source dicts; citations to non-legal sources are left as they are.
     Consecutive citations that resolve to the same label ("[1][2]" from one clause split in two
@@ -140,7 +144,12 @@ def render_citations(answer: str, sources: list[dict], template: str = "[{}]") -
         source = by_id.get(int(match.group(1)))
         if not source or not source.get("citation"):
             return match.group(0)
-        text, point = source["citation"], match.group(2)
+        clause, clause_point, point = match.group(2), match.group(3), match.group(4)
+        if clause and source.get("article") is not None:
+            text = f"Điều {source['article']}, Khoản {clause}"
+            point = clause_point
+        else:
+            text = source["citation"]
         if point and "Điểm" not in text:
             text += f", Điểm {point}"
         return template.format(text)
@@ -150,6 +159,40 @@ def render_citations(answer: str, sources: list[dict], template: str = "[{}]") -
         return " ".join(dict.fromkeys(labels)) if any(" " in x for x in labels) else "".join(labels)
 
     return _CITATION_RUN_RE.sub(run, answer)
+
+
+def article_label(label: str | None) -> str | None:
+    """The heading path down to the article: "Chương V … > Điều 34. …" (clause part removed)."""
+    if not label:
+        return label
+    parts = label.split(" > ")
+    for i, part in enumerate(parts):
+        if _ARTICLE_PART_RE.match(part.strip()):
+            return " > ".join(parts[: i + 1])
+    return label
+
+
+def describe_units(units: list[str], point: str | None = None) -> str:
+    """Compact description of what a source covers.
+
+    ["Khoản 1 (điểm a)", "Khoản 1 (điểm b–c)", "Khoản 3"] -> "Khoản 1 (điểm a, b, c) · Khoản 3".
+    With ``point`` (asked in the question) and a single clause: "Khoản 2 · Điểm d".
+    """
+    clauses: dict[str, list[str]] = {}
+    for unit in units:
+        section = parse_section("Điều 1. x > " + unit) if unit else LegalSection()
+        if not section.clauses:
+            if unit:
+                clauses.setdefault(unit, [])
+            continue
+        key = section.clauses[0] if len(section.clauses) == 1 else unit.split(" (")[0]
+        points = clauses.setdefault(key if key.startswith("Khoản") else f"Khoản {key}", [])
+        points.extend(p for p in section.points if p not in points)
+    if point and len(clauses) == 1:
+        return f"{next(iter(clauses))} · Điểm {point}"
+    return " · ".join(
+        f"{name} (điểm {', '.join(points)})" if points else name for name, points in clauses.items()
+    )
 
 
 # ----------------------------------------------------------------------------- question references

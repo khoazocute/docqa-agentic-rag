@@ -17,7 +17,7 @@ from pathlib import Path
 import httpx
 import streamlit as st
 
-from docqa.legal import render_citations, roman_to_int
+from docqa.legal import describe_units, render_citations, roman_to_int
 
 API_URL = os.getenv("API_URL", "http://localhost:8000").rstrip("/")
 API_KEY = os.getenv("DOCQA_API_KEY", "")
@@ -131,11 +131,18 @@ def show_article(number: int, clauses: tuple[str, ...] = ()) -> None:
     st.caption(f"Nguồn: {article['file']}")
 
 
-def _relevance(source: dict, sources: list[dict]) -> str:
+def _relevance(source: dict, sources: list[dict]) -> tuple[str, str]:
+    """(label, tooltip) for the top-right corner of a card."""
     if source.get("exact"):
-        return ":green[**Tra cứu trực tiếp**]"
+        return (
+            ":green[**✓ Đúng điều được hỏi**]",
+            "Lấy theo số điều/khoản/điểm nêu trong câu hỏi, không qua xếp hạng tìm kiếm.",
+        )
     best = max((s["score"] for s in sources if not s.get("exact")), default=0) or 1
-    return f"{round(100 * source['score'] / best)}% liên quan"
+    return (
+        f"{round(100 * source['score'] / best)}% liên quan",
+        "So với nguồn liên quan nhất trong câu trả lời này (không phải độ chính xác tuyệt đối).",
+    )
 
 
 def render_source_card(source: dict, sources: list[dict], key: str) -> None:
@@ -149,18 +156,12 @@ def render_source_card(source: dict, sources: list[dict], key: str) -> None:
             return
         left, right = st.columns([1, 1])
         left.badge(f"Điều {source['article']}", color="blue")
-        right.markdown(_relevance(source, sources))
-        location = [source.get("chapter") or ""]
-        if source.get("clauses"):
-            clauses = source["clauses"]
-            location.append(
-                f"Khoản {clauses[0]}" if len(clauses) == 1 else f"Khoản {clauses[0]}–{clauses[-1]}"
-            )
-        if source.get("points"):
-            points = source["points"]
-            location.append(
-                f"Điểm {points[0]}" if len(points) == 1 else f"Điểm {points[0]}–{points[-1]}"
-            )
+        label, tooltip = _relevance(source, sources)
+        right.markdown(label, help=tooltip)
+        covered = describe_units(source.get("units") or [], source.get("point"))
+        location = [source.get("chapter") or "", covered]
+        if source.get("cited"):
+            location.append("được trích dẫn")
         st.caption(" · ".join(x for x in location if x))
         st.markdown(f"**{_escape(source.get('article_title') or '')}**")
         st.caption(_escape(source["snippet"][:260]))
@@ -171,18 +172,15 @@ def render_source_card(source: dict, sources: list[dict], key: str) -> None:
 def render_sources(sources: list[dict], message_index: int) -> None:
     if not sources:
         return
-    shown = [s for s in sources if s.get("cited") or s.get("exact")] or sources
-    st.markdown(f"**Căn cứ pháp lý & nguồn ({len(shown)})**")
-    columns = st.columns(3)
-    for i, source in enumerate(shown):
-        with columns[i % 3]:
-            render_source_card(source, sources, key=f"src-{message_index}-{source['id']}")
-    others = [s for s in sources if s not in shown]
-    if others:
-        with st.expander(f"Các đoạn khác đã tìm thấy nhưng không được trích dẫn ({len(others)})"):
-            for source in others:
-                label = source.get("citation") or source.get("section") or source["file"]
-                st.caption(f"[{source['id']}] {label} — {source['snippet'][:160]}")
+    legal = any(s.get("article") is not None for s in sources)
+    # Cited and directly looked-up sources first; the others are still shown (as context used).
+    ordered = sorted(sources, key=lambda s: not (s.get("cited") or s.get("exact")))
+    title = f"Nguồn căn cứ pháp lý ({len(sources)} điều)" if legal else f"Nguồn ({len(sources)})"
+    with st.expander(title, expanded=True):
+        columns = st.columns(3)
+        for i, source in enumerate(ordered):
+            with columns[i % 3]:
+                render_source_card(source, sources, key=f"src-{message_index}-{source['id']}")
 
 
 def render_sync_report(report: dict) -> None:

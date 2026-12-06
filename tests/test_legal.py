@@ -2,6 +2,8 @@ import pytest
 
 from docqa.legal import (
     LegalReference,
+    article_label,
+    describe_units,
     find_references,
     matches,
     parse_section,
@@ -99,3 +101,14 @@ def test_specificity_prefers_labelled_clauses():
     ref = LegalReference(34, "1", "e")
     assert matches(lead_in, ref) and matches(ART34_K1, ref)
     assert specificity(ART34_K1, ref) > specificity(lead_in, ref)
+
+
+def test_finer_citations_and_unit_descriptions():
+    sources = [{"id": 1, "article": 70, "citation": "Điều 70"}]
+    assert render_citations("A [1:1.a], B [1:3].", sources) == (
+        "A [Điều 70, Khoản 1, Điểm a], B [Điều 70, Khoản 3]."
+    )
+    units = ["Khoản 1 (điểm a)", "Khoản 1 (điểm b–c)", "Khoản 3"]
+    assert describe_units(units) == "Khoản 1 (điểm a, b, c) · Khoản 3"
+    assert describe_units(["Khoản 2 (điểm a–d)"], point="d") == "Khoản 2 · Điểm d"
+    assert article_label(ART63_K2).endswith("Điều 63. Đăng ký lần đầu và đăng ký biến động")

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from llama_index.core import QueryBundle, VectorStoreIndex
 from llama_index.core.retrievers import BaseRetriever
@@ -64,6 +64,9 @@ class RetrievedChunk:
     vector_score: float | None = None
     bm25_score: float | None = None
     exact: bool = False  # found by the reference named in the question ("Điều 63 khoản 2")
+    point: str | None = None  # the point (điểm) the question asked for, if any
+    # When several chunks of one article are merged into one source: the chunks, best first.
+    parts: list[RetrievedChunk] = field(default_factory=list)
 
     @property
     def text(self) -> str:

@@ -143,7 +143,8 @@ def test_follow_up_is_resolved_from_the_conversation(service):
 
     third = service.ask("điểm b thì sao?", first.session_id)
     assert third.standalone_question == "Điểm b khoản 2 Điều 3 quy định gì?"
-    assert third.sources[0].points == ["b"]
+    assert third.sources[0].point == "b" and "b" in third.sources[0].points
+    assert third.sources[0].citation == "Điều 3, Khoản 2, Điểm b"
 
     history = service.history(first.session_id)
     assert [t.rewrite for t in history.turns] == ["none", "rule", "rule"]

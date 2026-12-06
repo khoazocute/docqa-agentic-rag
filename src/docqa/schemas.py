@@ -30,6 +30,11 @@ class Source(BaseModel):
     chapter: str | None = None
     clauses: list[str] = Field(default_factory=list)
     points: list[str] = Field(default_factory=list)
+    units: list[str] = Field(
+        default_factory=list,
+        description="Parts of the article in this source, e.g. ['Khoản 1 (điểm a–d)', 'Khoản 3'].",
+    )
+    point: str | None = Field(default=None, description="The point the question asked for.")
     citation: str | None = Field(default=None, description="e.g. 'Điều 63, Khoản 2'.")
 
 

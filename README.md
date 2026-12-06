@@ -9,7 +9,7 @@ It is built with **LlamaIndex** (ingestion, indexing, retrieval), **Google ADK**
 ## Highlights
 
 - **Structure-aware chunking** (headings, tables kept row by row, section path embedded with every chunk) raised retrieval **Hit@1 from 64% to 79%** on real Vietnamese documents.
-- **Legal-text mode** for Vietnamese statutes: chunks follow Chương › Mục › Điều › Khoản › Điểm, a question that names an article ("Điều 63 khoản 2") is answered from exactly that clause, and answers cite `[Điều 63, Khoản 2, Điểm a]` with a full-text view of the article.
+- **Legal-text mode** for Vietnamese statutes: chunks follow Chương › Mục › Điều › Khoản › Điểm, a question that names an article ("Điều 63 khoản 2") is answered from exactly that clause, answers cite `[Điều 63, Khoản 2, Điểm a]` with a full-text view of the article, and retrieval is small-to-big: ranked by clause/point chunk, answered and shown by article.
 - **Conversation memory**: follow-ups ("còn khoản 2 thì sao?") are rewritten from the conversation's focus by rules, with an LLM fallback, raising follow-up retrieval Hit@1 from 33% to 71%; history never enters the answer prompt.
 - **Hybrid retrieval** (BM25 + dense vectors, Reciprocal Rank Fusion) on a custom LlamaIndex retriever over Qdrant.
 - **Agentic RAG**: an ADK agent plans sub-questions, searches, re-searches and verifies its cited answer. LlamaIndex retrieval is exposed to it as tools.
@@ -236,6 +236,7 @@ All settings come from environment variables or `.env`; see [.env.example](.env.
 | `CANDIDATE_TOP_K` / `TOP_K` / `RRF_K` | `8` / `4` / `60` | Candidates per retriever, chunks given to the LLM, fusion constant |
 | `MIN_SIMILARITY` | `0.55` | Similarity gate before the LLM is called (calibrated for `gemini-embedding-2`) |
 | `INJECTION_DEFENSE` | `off` | `off`, `spotlight` or `full` |
+| `GROUP_BY_ARTICLE` | `true` | Legal texts: merge retrieved chunks of one article into one source; top-k then counts articles. Keep `CANDIDATE_TOP_K` ≥ 3 × `TOP_K` |
 | `MEMORY_TURNS` | `4` | Recent turns shown to the follow-up rewriter |
 | `MEMORY_LLM_REWRITE` | `true` | LLM rewrite when the rules cannot resolve a follow-up |
 | `SESSION_TTL_HOURS` | `72` | Conversation expiry |

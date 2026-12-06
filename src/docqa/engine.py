@@ -15,7 +15,7 @@ from llama_index.core.base.embeddings.base import BaseEmbedding
 from llama_index.core.llms import LLM
 from llama_index.core.node_parser import SentenceSplitter
 from llama_index.core.retrievers import BaseRetriever
-from llama_index.core.schema import BaseNode, Document, MetadataMode, QueryBundle
+from llama_index.core.schema import BaseNode, Document, MetadataMode, QueryBundle, TextNode
 
 from docqa.config import NOT_FOUND_MESSAGE, SUPPORTED_EXTENSIONS, Settings
 from docqa.documents import LoadResult, load_directory
@@ -23,6 +23,7 @@ from docqa.images import Captioner, CaptionService, llm_captioner
 from docqa.injection import leaks_instructions, sanitize, strip_unknown_links
 from docqa.legal import (
     LegalReference,
+    article_label,
     find_references,
     matches,
     parse_section,
@@ -77,6 +78,26 @@ _UNSAFE_FILENAME_CHARS = re.compile(r"[\\/:*?\"<>|\x00-\x1f]")
 
 def _elapsed_ms(start: float) -> float:
     return round((time.perf_counter() - start) * 1000, 1)
+
+
+# Legal grouping: how many chunks to retrieve per article kept, and how much text per article.
+ARTICLE_POOL_FACTOR = 3
+MAX_PARTS_PER_ARTICLE = 4
+MAX_ARTICLE_CHARS = 3500
+_LEAD_IN = re.compile(r":\s*$")
+
+
+def _focused_text(chunk: RetrievedChunk) -> str:
+    """Text for the source snippet: the asked point, else the best part without its lead-in."""
+    text = max(chunk.parts, key=lambda p: p.score).text if chunk.parts else chunk.text
+    paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
+    if chunk.point:
+        for i, paragraph in enumerate(paragraphs):
+            if paragraph.startswith(f"{chunk.point})"):
+                return "\n\n".join(paragraphs[i:])
+    while len(paragraphs) > 1 and _LEAD_IN.search(paragraphs[0]):
+        paragraphs = paragraphs[1:]
+    return "\n\n".join(paragraphs) if paragraphs else text
 
 
 def _section(node: BaseNode) -> str | None:
@@ -534,7 +555,10 @@ class DocQAEngine:
             best = max((specificity(_section(n), ref) for n in pool), default=0)
             pool = [n for n in pool if specificity(_section(n), ref) == best]
             key = ("ref", ref.article, ref.clause, ref.point, source)
-            per_ref.append(self._rank_subset(question, pool, top_k, key=key))
+            ranked = self._rank_subset(question, pool, top_k, key=key)
+            for chunk in ranked:
+                chunk.point = ref.point
+            per_ref.append(ranked)
         # Round-robin so that "So sánh Điều 33 và Điều 34" gets both articles.
         picked: dict[str, RetrievedChunk] = {}
         for i in range(top_k):
@@ -548,6 +572,88 @@ class DocQAEngine:
         return chunks
 
     # ------------------------------------------------------------- legal texts
+    def _group_by_article(self, chunks: list[RetrievedChunk], top_k: int) -> list[RetrievedChunk]:
+        """Small-to-big: rank by chunk, answer by article.
+
+        Long articles are chunked down to clauses and points, so their chunks crowd the top-k
+        (five points of one article instead of five articles). Chunks are grouped by article,
+        in order of their best chunk; the top-k articles are kept, each with its matched parts
+        merged in reading order. Non-legal chunks stay as they are.
+        """
+        groups: dict[tuple, list[RetrievedChunk]] = {}
+        for chunk in chunks:
+            number = parse_section(chunk.section).article
+            key = (chunk.source, number) if number is not None else ("node", chunk.node.node_id)
+            if key not in groups and len(groups) >= top_k:
+                continue
+            groups.setdefault(key, []).append(chunk)
+        return [self._merge_parts(parts) for parts in groups.values()]
+
+    def _merge_parts(self, parts: list[RetrievedChunk]) -> RetrievedChunk:
+        """One source from several chunks of an article (lead-in sentences shown once)."""
+        if any(p.exact for p in parts):
+            # The question named this article's clause or point: other parts found by search
+            # (another clause's "điểm d") would blur the snippet and the citation.
+            parts = [p for p in parts if p.exact]
+        parts = parts[:MAX_PARTS_PER_ARTICLE]
+        position = {n.node_id: i for i, n in enumerate(self._nodes)}
+        while len(parts) > 1:
+            ordered = sorted(parts, key=lambda c: position.get(c.node.node_id, 0))
+            seen: set[str] = set()
+            paragraphs = []
+            for part in ordered:
+                for paragraph in part.text.split("\n\n"):
+                    key = " ".join(paragraph.split())
+                    if key and key not in seen:
+                        seen.add(key)
+                        paragraphs.append(paragraph.strip())
+            text = "\n\n".join(paragraphs)
+            if len(text) <= MAX_ARTICLE_CHARS:
+                break
+            parts = parts[:-1]  # drop the lowest-ranked part
+        if len(parts) == 1:
+            return parts[0]
+        best = parts[0]
+        node = TextNode(
+            id_=best.node.node_id,
+            text=text,
+            metadata={**(best.node.metadata or {}), "section": article_label(best.section)},
+        )
+        return RetrievedChunk(
+            node=node,
+            score=best.score,
+            vector_score=best.vector_score,
+            bm25_score=best.bm25_score,
+            exact=any(p.exact for p in parts),
+            point=next((p.point for p in parts if p.point), None),
+            parts=ordered,
+        )
+
+    @staticmethod
+    def _legal_fields(chunk: RetrievedChunk) -> dict:
+        """Source fields for legal texts: article, clauses and points covered, citation."""
+        fields = source_fields(chunk.section)
+        if not fields:
+            return {}
+        sections = [parse_section(p.section) for p in chunk.parts] or [parse_section(chunk.section)]
+        clauses = list(dict.fromkeys(c for s in sections for c in s.clauses))
+        points = list(dict.fromkeys(p for s in sections for p in s.points))
+        citation = f"Điều {fields['article']}"
+        if len(clauses) == 1:
+            citation += f", Khoản {clauses[0]}"
+            if chunk.point:
+                citation += f", Điểm {chunk.point}"
+            elif len(points) == 1:
+                citation += f", Điểm {points[0]}"
+        fields.update(
+            clauses=clauses,
+            points=points,
+            units=[s.unit for s in sections if s.unit],
+            point=chunk.point,
+            citation=citation,
+        )
+        return fields
+
     def legal_articles(self) -> dict[int, LegalArticle]:
         """Full text of every article of the indexed legal texts, parsed from the source files."""
         self.ensure_ready()
@@ -760,7 +866,15 @@ class DocQAEngine:
         self.ensure_ready()  # one-off load/sync cost is not part of the query latency
         total_start = time.perf_counter()
         retrieval_start = time.perf_counter()
-        result = self.retrieve(question, top_k=top_k, chapter=chapter, article=article)
+        top_k = top_k or self.settings.top_k
+        group = self.settings.group_by_article
+        # Grouping by article needs a wider pool: several chunks often come from one article.
+        pool = top_k * ARTICLE_POOL_FACTOR if group else top_k
+        result = self.retrieve(question, top_k=pool, chapter=chapter, article=article)
+        if group and any(parse_section(c.section).is_legal for c in result.chunks):
+            result.chunks = self._group_by_article(result.chunks, top_k)
+        else:
+            result.chunks = result.chunks[:top_k]
         latency = {"retrieval": _elapsed_ms(retrieval_start)}
 
         if not result.chunks:
@@ -806,9 +920,9 @@ class DocQAEngine:
                 else None,
                 bm25_score=round(chunk.bm25_score, 4) if chunk.bm25_score is not None else None,
                 cited=number in cited,
-                snippet=snippet(chunk.text),
+                snippet=snippet(_focused_text(chunk)),
                 exact=chunk.exact,
-                **source_fields(chunk.section),
+                **self._legal_fields(chunk),
             )
             for number, chunk in enumerate(result.chunks, start=1)
         ]

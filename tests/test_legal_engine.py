@@ -118,3 +118,38 @@ def test_legal_api(legal_engine):
 def test_non_legal_corpus_is_unaffected(engine):
     assert engine.legal_articles() == {} and engine.legal_outline() == []
     assert not any(c.exact for c in engine.retrieve("Điều 3 quy định gì?").chunks)
+
+
+def test_sources_are_grouped_by_article(legal_engine):
+    legal_engine.llm.forced_answer = "Theo đoạn trích [1:2.a]."
+    result = legal_engine.query(
+        "Trường hợp đăng ký phòng đã có người đặt hoặc đang bảo trì", top_k=3
+    )
+    articles = [s.article for s in result.sources]
+    assert len(articles) == len(set(articles))  # one source per article
+    article_3 = next(s for s in result.sources if s.article == 3)
+    assert len(article_3.units) >= 2 and article_3.citation.startswith("Điều 3")
+    prompt = legal_engine.llm.prompts[-1]
+    assert prompt.count("trừ các trường hợp sau đây:") == 1  # the shared lead-in appears once
+
+
+def test_asked_point_focuses_the_snippet(legal_engine):
+    legal_engine.llm.forced_answer = "Nội dung [1]."
+    source = legal_engine.query("Điểm b khoản 2 Điều 3 quy định gì?").sources[0]
+    assert source.exact and source.point == "b"
+    assert source.snippet.startswith("b) Phòng đang bảo trì")
+    assert source.citation == "Điều 3, Khoản 2, Điểm b"
+
+
+def test_grouping_can_be_disabled(legal_engine):
+    legal_engine.settings = legal_engine.settings.with_overrides(group_by_article=False)
+    legal_engine.llm.forced_answer = "Nội dung [1]."
+    result = legal_engine.query("Khoản 2 Điều 3 nói gì?", top_k=4)
+    assert [s.article for s in result.sources].count(3) > 1
+
+
+def test_named_part_is_not_mixed_with_other_parts_of_the_article(legal_engine):
+    legal_engine.llm.forced_answer = "Nội dung [1]."
+    # BM25 also matches clause 1 ("đăng ký ... 24 giờ"); only the named point may be kept.
+    source = legal_engine.query("Điểm b khoản 2 Điều 3 về đăng ký trước 24 giờ?").sources[0]
+    assert source.clauses == ["2"] and source.snippet.startswith("b)")

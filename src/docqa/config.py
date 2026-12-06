@@ -108,6 +108,8 @@ class Settings:
     top_k: int = 4
     rrf_k: int = 60
     min_similarity: float = 0.55
+    # Legal texts: retrieve chunks (clauses, points), answer from whole articles' matched parts.
+    group_by_article: bool = True
 
     # Security
     injection_defense: str = "off"
@@ -152,6 +154,7 @@ class Settings:
             top_k=_env_int("TOP_K", 4, minimum=1),
             rrf_k=_env_int("RRF_K", 60, minimum=1),
             min_similarity=_env_float("MIN_SIMILARITY", 0.55),
+            group_by_article=_env_bool("GROUP_BY_ARTICLE", True),
             injection_defense=_env_choice("INJECTION_DEFENSE", "off", INJECTION_DEFENSES),
             memory_turns=_env_int("MEMORY_TURNS", 4, minimum=1),
             memory_llm_rewrite=_env_bool("MEMORY_LLM_REWRITE", True),
