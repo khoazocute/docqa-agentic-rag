@@ -15,6 +15,8 @@ NOT_FOUND_MESSAGE = "Tôi không tìm thấy thông tin này trong tài liệu �
 SUPPORTED_EXTENSIONS: tuple[str, ...] = (".txt", ".md", ".pdf", ".docx")
 
 LLM_PROVIDERS = ("google", "ollama")
+# "hash": local lexical hashing embeddings, no API call (offline or out-of-quota fallback).
+EMBED_PROVIDERS = ("google", "ollama", "hash")
 VECTOR_STORES = ("simple", "qdrant")
 RETRIEVAL_MODES = ("vector", "bm25", "hybrid")
 # sentence: fixed-size sentence splitting of each file/page (original behaviour).
@@ -122,7 +124,7 @@ class Settings:
             llm_provider=_env_choice("LLM_PROVIDER", "google", LLM_PROVIDERS),
             llm_model=_env_str("LLM_MODEL", "gemini-3.5-flash-lite"),
             llm_temperature=_env_float("LLM_TEMPERATURE", 0.1),
-            embed_provider=_env_choice("EMBED_PROVIDER", "google", LLM_PROVIDERS),
+            embed_provider=_env_choice("EMBED_PROVIDER", "google", EMBED_PROVIDERS),
             embed_model=_env_str("EMBED_MODEL", "gemini-embedding-2"),
             agent_model=_env_str("ADK_MODEL", "gemini-3.5-flash-lite"),
             agent_max_llm_calls=_env_int("AGENT_MAX_LLM_CALLS", 15, minimum=2),

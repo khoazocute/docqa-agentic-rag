@@ -92,3 +92,17 @@ def test_short_pages_are_merged_into_the_next_page():
     assert parts[0].metadata["page_label"] == "7-9"
     assert parts[1].metadata["page_label"] == "10-11"  # short tail joins the previous group
     assert parts[1].text.endswith("Cảm ơn")
+
+
+def test_hashing_embedding_is_local_and_lexical():
+    from docqa.providers import HashingEmbedding, build_embed_model
+
+    model = build_embed_model(Settings(embed_provider="hash"))
+    assert isinstance(model, HashingEmbedding)
+    a = model.get_text_embedding("Đăng ký biến động đất đai")
+    b = model.get_query_embedding("đăng ký biến động")
+    c = model.get_query_embedding("bảng giá đất của tỉnh")
+    assert a == model.get_text_embedding("Đăng ký biến động đất đai")  # deterministic
+    dot = lambda x, y: sum(p * q for p, q in zip(x, y, strict=True))  # noqa: E731
+    assert dot(a, b) > dot(a, c)
+    assert abs(dot(a, a) - 1.0) < 1e-9
