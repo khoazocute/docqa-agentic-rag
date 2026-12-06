@@ -114,6 +114,21 @@ def main(argv: list[str] | None = None) -> int:
         "directory", type=Path, nargs="?", default=Path("data/benchmarks/deepset_injections")
     )
 
+    qa = sub.add_parser(
+        "qa-bench", help="Open-domain answer evaluation on UIT-ViQuAD 2.0 (answers and refusals)"
+    )
+    qa.add_argument(
+        "parquet",
+        type=Path,
+        nargs="?",
+        default=Path("data/benchmarks/viquad2/data/validation-00000-of-00001.parquet"),
+    )
+    qa.add_argument("--answerable", type=int, default=100)
+    qa.add_argument("--unanswerable", type=int, default=100)
+    qa.add_argument("--seed", type=int, default=42)
+    qa.add_argument("--delay", type=float, default=0.0, help="Seconds between questions")
+    qa.add_argument("--out", type=Path, default=Path("eval/results"))
+
     serve = sub.add_parser("serve", help="Run the REST API")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
@@ -132,6 +147,8 @@ def main(argv: list[str] | None = None) -> int:
         return _bench(args, parser)
     if args.command == "chunk-bench":
         return _chunk_bench(args)
+    if args.command == "qa-bench":
+        return _qa_bench(args)
     if args.command == "injection-detector":
         from docqa.injection_eval import evaluate_detector
 
@@ -283,6 +300,44 @@ def _injection_eval(args, parser) -> int:
     )
     print(to_markdown(summarize(rows)))
     print(f"\nReport: {write_report(rows, args.out)}")
+    return 0
+
+
+def _qa_bench(args) -> int:
+    """Index the ViQuAD articles in a separate store and score one-shot RAG answers."""
+    from docqa.config import Settings
+    from docqa.engine import DocQAEngine
+    from docqa.qa_eval import load_viquad_cases, summarize, to_markdown, write_corpus, write_report
+
+    base = Settings.from_env()
+    root = base.storage_dir / "qa_bench"
+    settings = base.with_overrides(
+        data_dir=root / "corpus", storage_dir=root / "index", vector_store="simple"
+    )
+    articles, cases = load_viquad_cases(args.parquet, args.answerable, args.unanswerable, args.seed)
+    write_corpus(articles, settings.data_dir)
+    engine = DocQAEngine(settings)
+    engine.ensure_ready()  # builds the index once; later runs reuse it
+
+    from docqa.qa_eval import evaluate
+
+    rows = evaluate(engine, cases, delay=args.delay)
+    summary = summarize(rows)
+    config = {
+        "articles": len(articles),
+        "answerable": args.answerable,
+        "unanswerable": args.unanswerable,
+        "seed": args.seed,
+        "llm": f"{settings.llm_provider}/{settings.llm_model}",
+        "embed": f"{settings.embed_provider}/{settings.embed_model}",
+        "chunk_strategy": settings.chunk_strategy,
+        "chunk_size": settings.chunk_size,
+        "retrieval": settings.retrieval_mode,
+        "top_k": settings.top_k,
+        "min_similarity": settings.min_similarity,
+    }
+    print(to_markdown(summary, config))
+    print(f"\nReport: {write_report(rows, summary, config, args.out)}")
     return 0
 
 
