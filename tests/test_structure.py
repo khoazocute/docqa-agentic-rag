@@ -387,3 +387,56 @@ def test_short_articles_are_never_merged_with_the_next_one():
     ]
     assert max(articles_per_group) == 1
     assert articles_per_group.count(1) == 4  # Điều 1–4 each alone
+
+
+def test_legal_units_follow_clause_and_point_boundaries():
+    from docqa.structure import legal_units
+
+    lead = "Nhà nước thu hồi đất trong các trường hợp sau đây:"
+    clause_1 = ["1. Xây dựng công trình công cộng, bao gồm:"] + [
+        f"{letter}) Công trình loại {letter} " + "gồm nhiều hạng mục chi tiết " * 6 + ";"
+        for letter in "abcdef"
+    ]
+    clause_2 = ["2. Dự án an sinh xã hội."]
+    clause_3 = ["3. Dự án khu đô thị."]
+
+    units = legal_units([lead, *clause_1, *clause_2, *clause_3], budget=150)
+    labels = [label for label, _ in units]
+
+    # The long clause 1 is split by points, each group repeating the clause's lead-in.
+    point_units = [(label, text) for label, text in units if label.startswith("Khoản 1 (điểm")]
+    assert len(point_units) > 1
+    assert all(
+        text.startswith("1. Xây dựng công trình công cộng, bao gồm:") for _, text in point_units
+    )
+    # Short clauses are packed together and never cut.
+    assert labels[-1] == "Khoản 2–3"
+    assert units[-1][1] == "2. Dự án an sinh xã hội.\n\n3. Dự án khu đô thị."
+    # No point appears in two units.
+    texts = " ".join(text for _, text in units)
+    assert all(texts.count(f"{letter}) Công trình") == 1 for letter in "abcdef")
+
+
+def test_short_article_stays_one_unit():
+    from docqa.structure import legal_units
+
+    assert legal_units(["1. Ngắn.", "2. Cũng ngắn."]) == [("", "1. Ngắn.\n\n2. Cũng ngắn.")]
+
+
+def test_structured_law_labels_chunks_down_to_the_clause(tmp_path):
+    long_clause = "\n".join(
+        [
+            f"{i}. Khoản số {i} " + "quy định chi tiết về việc đăng ký và sử dụng phòng " * 12 + "."
+            for i in range(1, 6)
+        ]
+    )
+    text = FAKE_LAW.replace(
+        "Điều 4. Hủy đặt phòng\n", "Điều 4. Hủy đặt phòng\n" + long_clause + "\n"
+    )
+    (tmp_path / "luat.txt").write_text(text, encoding="utf-8")
+
+    docs = structured_documents(tmp_path / "luat.txt", "luat.txt", 200, ["source"], ["source"])
+
+    article_4 = [d.metadata["section"] for d in docs if "Điều 4." in d.metadata.get("section", "")]
+    assert len(article_4) > 1
+    assert all(" > Khoản " in label for label in article_4)

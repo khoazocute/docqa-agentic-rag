@@ -514,6 +514,127 @@ def read_blocks(path: Path, captions: CaptionService | None = None) -> list[Bloc
     return read_markdown(text) if suffix == ".md" else read_plain_text(text)
 
 
+# ----------------------------------------------------------------------------- legal clauses
+# Inside an article: clauses (khoản) "1.", "2a." and points (điểm) "a)", "đ)", "a1)".
+_CLAUSE_RE = re.compile(r"^(\d+[a-zđ]?)\.\s")
+_POINT_RE = re.compile(r"^([a-zđ]\d?)\)\s")
+# Text budget of one legal unit: leaves room in a 512-token chunk for the heading path.
+LEGAL_UNIT_TOKENS = 380
+
+
+@dataclass
+class _Clause:
+    number: str | None  # None for points that hang directly off the article
+    lead: list[str] = field(default_factory=list)  # "1. Xây dựng trụ sở ..., bao gồm:" (+ notes)
+    points: list[tuple[str, str]] = field(default_factory=list)  # ("a", "a) Xây dựng ...")
+
+    def text(self) -> str:
+        return PARAGRAPH_SEPARATOR.join(self.lead + [p for _, p in self.points])
+
+
+def _parse_clauses(paragraphs: list[str]) -> tuple[list[str], list[_Clause]]:
+    """Split an article's paragraphs into its lead-in and its clauses with their points."""
+    intro: list[str] = []
+    clauses: list[_Clause] = []
+    for text in paragraphs:
+        clause, point = _CLAUSE_RE.match(text), _POINT_RE.match(text)
+        if clause:
+            clauses.append(_Clause(clause.group(1), [text]))
+        elif point:
+            if not clauses:
+                clauses.append(_Clause(None))
+            clauses[-1].points.append((point.group(1), text))
+        elif clauses and clauses[-1].points:  # continuation of the last point
+            label, previous = clauses[-1].points[-1]
+            clauses[-1].points[-1] = (label, previous + PARAGRAPH_SEPARATOR + text)
+        elif clauses:
+            clauses[-1].lead.append(text)
+        else:
+            intro.append(text)
+    return intro, clauses
+
+
+def legal_units(paragraphs: list[str], budget: int = LEGAL_UNIT_TOKENS) -> list[tuple[str, str]]:
+    """Pack an article into (label, text) units along its clause and point boundaries.
+
+    Whole clauses are packed together up to ``budget`` tokens and never cut. A clause longer
+    than that is split into groups of points, each repeating the clause's lead-in so it keeps
+    its context ("1. Xây dựng trụ sở cơ quan, ..., bao gồm:"). Labels name what a unit covers:
+    "Khoản 2", "Khoản 2–4", "Khoản 1 (điểm a–e)". A short article stays a single unit.
+    """
+    from llama_index.core.utils import get_tokenizer
+
+    tokenize = get_tokenizer()
+
+    def size(text: str) -> int:
+        return len(tokenize(text))
+
+    whole = PARAGRAPH_SEPARATOR.join(paragraphs)
+    intro, clauses = _parse_clauses(paragraphs)
+    if size(whole) <= budget or not clauses:
+        return [("", whole)]
+
+    units: list[tuple[str, str]] = []
+    pending: list[str] = list(intro)
+    numbers: list[str] = []
+
+    def label(nums: list[str]) -> str:
+        nums = [n for n in nums if n]
+        if not nums:
+            return ""
+        return f"Khoản {nums[0]}" if len(nums) == 1 else f"Khoản {nums[0]}–{nums[-1]}"
+
+    def flush() -> None:
+        if pending:
+            units.append((label(numbers), PARAGRAPH_SEPARATOR.join(pending)))
+        pending.clear()
+        numbers.clear()
+
+    for clause in clauses:
+        text = clause.text()
+        if size(text) <= budget:
+            if pending and size(PARAGRAPH_SEPARATOR.join([*pending, text])) > budget:
+                flush()
+            pending.append(text)
+            numbers.append(clause.number or "")
+            continue
+        # A long clause: emit what is pending, then groups of points under the clause's lead.
+        flush()
+        lead = PARAGRAPH_SEPARATOR.join(clause.lead)
+        if not clause.points:
+            units.append((label([clause.number or ""]), text))  # the splitter cuts it later
+            continue
+        group: list[tuple[str, str]] = []
+        for point in clause.points:
+            candidate = PARAGRAPH_SEPARATOR.join([lead] + [p for _, p in group] + [point[1]])
+            if group and size(candidate) > budget:
+                units.append(_point_unit(clause.number, lead, group))
+                group = []
+            group.append(point)
+        if group:
+            units.append(_point_unit(clause.number, lead, group))
+    flush()
+    return units
+
+
+def _point_unit(number: str | None, lead: str, points: list[tuple[str, str]]) -> tuple[str, str]:
+    """A group of points under its clause's lead-in, labelled "Khoản 1 (điểm a–e)"."""
+    body = PARAGRAPH_SEPARATOR.join(([lead] if lead else []) + [p for _, p in points])
+    first, last = points[0][0], points[-1][0]
+    span = f"điểm {first}" if first == last else f"điểm {first}–{last}"
+    return (f"Khoản {number} ({span})" if number else span.capitalize()), body
+
+
+def _token_count(text: str) -> int:
+    from llama_index.core.utils import get_tokenizer
+
+    return len(get_tokenizer()(text))
+
+
+def _is_article(section: Section) -> bool:
+    return bool(section.path) and bool(_ARTICLE_RE.match(section.path[-1]))
+
+
 def structured_documents(
     path: Path,
     source: str,
@@ -521,30 +642,47 @@ def structured_documents(
     excluded_embed: list[str],
     excluded_llm: list[str],
     captions: CaptionService | None = None,
+    chunk_tokens: int = 512,
 ) -> list[Document] | None:
-    """One Document per (merged) section, or None when the file has no usable structure."""
+    """One Document per (merged) section, or None when the file has no usable structure.
+
+    Legal articles longer than one chunk become one Document per group of clauses or points,
+    labelled down to the clause: "Chương V … > Điều 34. … > Khoản 1 (điểm a–e)". The text
+    budget of each unit is the chunk size minus the heading path embedded with it, so a unit is
+    never cut again by the sentence splitter unless a single point is itself too long.
+    """
     if path.suffix.lower() not in STRUCTURED_EXTENSIONS:
         return None
     sections = build_sections(read_blocks(path, captions))
     if not sections:
         return None
-    documents = []
-    for part, group in enumerate(merge_short_sections(sections, min_chars)):
-        text = PARAGRAPH_SEPARATOR.join(s.text() for s in group if s.text())
-        if not text.strip():
-            continue
+
+    def make(part: int, text: str, label: str) -> Document:
         metadata = {"file_name": path.name, "source": source}
-        label = _group_label(group)
         if label:
             metadata["section"] = label
-        documents.append(
-            Document(
-                id_=f"{source}::{part}",
-                text=text,
-                metadata=metadata,
-                excluded_embed_metadata_keys=list(excluded_embed),
-                excluded_llm_metadata_keys=list(excluded_llm),
-            )
+        return Document(
+            id_=f"{source}::{part}",
+            text=text,
+            metadata=metadata,
+            excluded_embed_metadata_keys=list(excluded_embed),
+            excluded_llm_metadata_keys=list(excluded_llm),
         )
+
+    documents: list[Document] = []
+    for group in merge_short_sections(sections, min_chars):
+        if len(group) == 1 and _is_article(group[0]):
+            article = group[0]
+            paragraphs = [render_block(b) for b in article.blocks if render_block(b)]
+            header = f"file_name: {path.name}\nsection: {article.label} > Khoản 99 (điểm a–z)\n\n"
+            budget = max(chunk_tokens - _token_count(header) - 24, chunk_tokens // 3)
+            for unit_label, text in legal_units(paragraphs, budget):
+                label = article.label + (SECTION_SEPARATOR + unit_label if unit_label else "")
+                if text.strip():
+                    documents.append(make(len(documents), text, label))
+            continue
+        text = PARAGRAPH_SEPARATOR.join(s.text() for s in group if s.text())
+        if text.strip():
+            documents.append(make(len(documents), text, _group_label(group)))
     logger.info("%s: %d sections -> %d parts", source, len(sections), len(documents))
     return documents or None

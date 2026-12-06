@@ -129,6 +129,7 @@ class DocQAEngine:
             self.settings.min_part_chars,
             self.settings.chunk_strategy,
             captions=self.captions,
+            chunk_size=self.settings.chunk_size,
         )
 
     @property

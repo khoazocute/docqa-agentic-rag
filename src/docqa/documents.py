@@ -55,6 +55,7 @@ def load_directory(
     min_part_chars: int = DEFAULT_MIN_PART_CHARS,
     strategy: str = "sentence",
     captions: CaptionService | None = None,
+    chunk_size: int = 512,
 ) -> LoadResult:
     """Load every supported file. One file may produce several Documents (e.g. PDF pages).
 
@@ -78,7 +79,7 @@ def load_directory(
     for file_path in discover_files(data_dir):
         source = file_path.relative_to(data_dir).as_posix()
         if strategy == "structure":
-            structured = _load_structured(file_path, source, min_part_chars, captions)
+            structured = _load_structured(file_path, source, min_part_chars, captions, chunk_size)
             if structured:
                 result.documents.extend(structured)
                 result.structured_ids.update(d.id_ for d in structured)
@@ -106,12 +107,22 @@ def load_documents(data_dir: Path, min_part_chars: int = DEFAULT_MIN_PART_CHARS)
 
 
 def _load_structured(
-    path: Path, source: str, min_chars: int, captions: CaptionService | None = None
+    path: Path,
+    source: str,
+    min_chars: int,
+    captions: CaptionService | None = None,
+    chunk_size: int = 512,
 ) -> list[Document] | None:
     """Section-based Documents, or None to fall back to the plain loader."""
     try:
         return structured_documents(
-            path, source, min_chars, EXCLUDED_EMBED_KEYS, EXCLUDED_LLM_KEYS, captions
+            path,
+            source,
+            min_chars,
+            EXCLUDED_EMBED_KEYS,
+            EXCLUDED_LLM_KEYS,
+            captions,
+            chunk_tokens=chunk_size,
         )
     except Exception as exc:  # a parsing problem must not lose the file: use the plain loader
         logger.warning("Structure parsing failed for %s, using plain text: %s", source, exc)
