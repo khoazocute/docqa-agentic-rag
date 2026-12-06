@@ -10,6 +10,7 @@ from docqa.structure import (
     Block,
     build_sections,
     infer_heading_level,
+    legal_heading_level,
     merge_short_sections,
     read_docx,
     read_markdown,
@@ -258,3 +259,92 @@ def test_plain_text_without_blank_lines_keeps_every_heading():
 )
 def test_captions_with_or_without_punctuation(text, kind):
     assert read_plain_text(text)[0].kind == kind
+
+
+# ----------------------------------------------------------------------------- legal texts
+# A fictional statute in the official layout: no heading styles, chapter titles on their own
+# line, clauses numbered "1." and points "a)", and lines wrapped as in a PDF extraction.
+FAKE_LAW = """LUẬT MẪU
+Chương I
+QUY ĐỊNH CHUNG
+Điều 1. Phạm vi điều chỉnh
+Luật này quy định về việc sử dụng phòng họp chung.
+Điều 2. Giải thích từ ngữ
+Trong Luật này, các từ ngữ dưới đây được hiểu như sau:
+1. Phòng họp chung là phòng dùng cho nhiều đơn vị.
+2. Người đặt phòng là người đăng ký sử dụng phòng
+họp trên hệ thống.
+Chương II
+ĐẶT PHÒNG
+Mục 1
+ĐĂNG KÝ
+Điều 3. Thời hạn đăng ký
+1. Người đặt phòng đăng ký trước ít nhất 24 giờ.
+2. Trường hợp khẩn cấp thì được đăng ký trước 2 giờ,
+trừ các trường hợp sau đây:
+a) Phòng đã có người đặt;
+b) Phòng đang bảo trì.
+Điều 4. Hủy đặt phòng
+Việc hủy đặt phòng thực hiện theo quy định tại Điều 3 của Luật này.
+"""
+
+
+@pytest.mark.parametrize(
+    ("line", "level"),
+    [
+        ("Phần thứ nhất", 1),
+        ("Chương II", 2),
+        ("Mục 1", 3),
+        ("Điều 34. Thu hồi đất vì mục đích quốc phòng", 4),
+        ("Điều 34 của Luật này quy định về thu hồi đất", None),  # a reference, not a heading
+        ("1. Nhà nước thu hồi đất trong các trường hợp", None),  # a clause
+        ("a) Phòng đã có người đặt;", None),
+    ],
+)
+def test_legal_heading_levels(line, level):
+    assert legal_heading_level(line) == level
+
+
+def test_legal_plain_text_keeps_clauses_inside_articles():
+    blocks = read_plain_text(FAKE_LAW)
+    headings = [b.text for b in blocks if b.kind == "heading"]
+
+    assert headings == [
+        "Chương I QUY ĐỊNH CHUNG",
+        "Điều 1. Phạm vi điều chỉnh",
+        "Điều 2. Giải thích từ ngữ",
+        "Chương II ĐẶT PHÒNG",
+        "Mục 1 ĐĂNG KÝ",
+        "Điều 3. Thời hạn đăng ký",
+        "Điều 4. Hủy đặt phòng",
+    ]
+    sections = build_sections(blocks)
+    article_3 = next(s for s in sections if s.path and s.path[-1].startswith("Điều 3."))
+    assert article_3.path == ["Chương II ĐẶT PHÒNG", "Mục 1 ĐĂNG KÝ", "Điều 3. Thời hạn đăng ký"]
+    text = article_3.text()
+    assert "1. Người đặt phòng đăng ký trước ít nhất 24 giờ." in text
+    assert "b) Phòng đang bảo trì." in text
+    # A clause wrapped across two lines is re-joined.
+    assert (
+        "đăng ký sử dụng phòng họp trên hệ thống."
+        in next(s for s in sections if s.path and s.path[-1].startswith("Điều 2.")).text()
+    )
+
+
+def test_legal_docx_without_heading_styles_is_structured(tmp_path):
+    docx = pytest.importorskip("docx")
+    document = docx.Document()
+    for line in FAKE_LAW.splitlines():
+        if line.strip():
+            paragraph = document.add_paragraph()
+            paragraph.add_run(line).bold = line.startswith(("Chương", "Điều", "Mục"))
+    document.save(str(tmp_path / "luat.docx"))
+
+    sections = build_sections(read_docx(tmp_path / "luat.docx"))
+
+    assert ["Chương I QUY ĐỊNH CHUNG", "Điều 1. Phạm vi điều chỉnh"] in [s.path for s in sections]
+
+
+def test_non_legal_text_still_uses_numbered_headings():
+    blocks = read_plain_text("1. Giới thiệu\nNội dung.\n\n2. Kết luận\nHết.")
+    assert [b.text for b in blocks if b.kind == "heading"] == ["1. Giới thiệu", "2. Kết luận"]

@@ -27,7 +27,7 @@ from docqa.images import CaptionService, docx_paragraph_images, format_descripti
 
 logger = logging.getLogger(__name__)
 
-STRUCTURED_EXTENSIONS = (".docx", ".md", ".txt")
+STRUCTURED_EXTENSIONS = (".docx", ".md", ".txt", ".pdf")  # .pdf: legal texts only
 SECTION_SEPARATOR = " > "
 PARAGRAPH_SEPARATOR = "\n\n"
 
@@ -54,6 +54,62 @@ _LEGAL_HEADING_RE = re.compile(
     r"^(phần|chương|mục|điều)\s+([0-9]+|[ivxlcdm]+)\b[.:]?\s*(.*)$", re.IGNORECASE
 )
 MAX_HEADING_CHARS = 150
+
+# Vietnamese legal documents: "Phần thứ nhất", "Chương I", "Mục 1", "Điều 34. Tên điều". Official
+# files usually format these as bold body text rather than heading styles, and their clauses are
+# numbered "1.", "2." (khoản) and "a)", "b)" (điểm), which must stay inside the article.
+_ARTICLE_RE = re.compile(r"^điều\s+\d+[a-zđ]?\s*[.:]", re.IGNORECASE)
+_LEGAL_STRICT_RE = re.compile(
+    r"^(?:(phần)\s+(?:thứ\s+\S+|[0-9]+|[ivxlcdm]+)|(chương)\s+(?:[0-9]+|[ivxlcdm]+)"
+    r"|(mục)\s+[0-9]+|(điều)\s+\d+[a-zđ]?\s*[.:])(?=\s|$|[.:])",
+    re.IGNORECASE,
+)
+LEGAL_MIN_ARTICLES = 3
+
+
+def is_legal_text(lines: list[str]) -> bool:
+    """True for texts with several "Điều N." article headings (laws, decrees, regulations)."""
+    return sum(1 for line in lines if _ARTICLE_RE.match(line.strip())) >= LEGAL_MIN_ARTICLES
+
+
+def legal_heading_level(line: str) -> int | None:
+    """Phần=1, Chương=2, Mục=3, Điều=4 for a legal heading line; clauses are never headings."""
+    line = line.strip()
+    if len(line) > MAX_HEADING_CHARS:
+        return None
+    match = _LEGAL_STRICT_RE.match(line)
+    if not match:
+        return None
+    kind = next(g for g in match.groups() if g)
+    return _LEGAL_LEVELS[kind.lower()]
+
+
+def _is_title_line(text: str) -> bool:
+    """A chapter title on its own line, e.g. "QUY ĐỊNH CHUNG" (mostly upper case, short)."""
+    letters = [c for c in text if c.isalpha()]
+    return (
+        bool(letters)
+        and len(text) <= MAX_HEADING_CHARS
+        and (sum(c.isupper() for c in letters) / len(letters) > 0.8)
+    )
+
+
+def _merge_legal_titles(blocks: list[Block]) -> list[Block]:
+    """Join "Chương I" with its title on the next line: "Chương I QUY ĐỊNH CHUNG"."""
+    merged: list[Block] = []
+    for block in blocks:
+        previous = merged[-1] if merged else None
+        bare = (
+            previous is not None
+            and previous.kind == "heading"
+            and previous.level < 4
+            and _LEGAL_STRICT_RE.fullmatch(previous.text.strip()) is not None
+        )
+        if bare and block.kind in ("paragraph", "heading") and _is_title_line(block.text):
+            previous.text = f"{previous.text} {block.text}"
+            continue
+        merged.append(block)
+    return merged
 
 
 @dataclass
@@ -104,7 +160,24 @@ def read_docx(path: Path, captions: CaptionService | None = None) -> list[Block]
                 for description in captions.describe_all(images, context, budget):
                     blocks.append(Block("image", description))
     _label_images(blocks)
-    return blocks
+    return _promote_legal_headings(blocks)
+
+
+def _promote_legal_headings(blocks: list[Block]) -> list[Block]:
+    """Official legal .docx files mark "Chương I" / "Điều 5." with bold text, not heading styles.
+
+    When a document has no usable heading styles but reads as a legal text, its Phần/Chương/
+    Mục/Điều lines become headings, and chapter titles on the following line are joined.
+    """
+    if sum(b.kind == "heading" for b in blocks) >= 2:
+        return blocks
+    if not is_legal_text([b.text for b in blocks if b.kind == "paragraph"]):
+        return blocks
+    promoted = []
+    for block in blocks:
+        level = legal_heading_level(block.text) if block.kind == "paragraph" else None
+        promoted.append(Block("heading", block.text, level=level) if level else block)
+    return _merge_legal_titles(promoted)
 
 
 def _label_images(blocks: list[Block]) -> None:
@@ -189,18 +262,21 @@ def read_plain_text(text: str) -> list[Block]:
     """
     blocks: list[Block] = []
     paragraph: list[str] = []
+    lines = text.splitlines()
+    # In legal texts only Phần/Chương/Mục/Điều are headings: "1." starts a clause, not a section.
+    heading_level = legal_heading_level if is_legal_text(lines) else infer_heading_level
 
     def flush() -> None:
         if paragraph:
             blocks.append(_classify(" ".join(paragraph), None, ""))
             paragraph.clear()
 
-    for raw in text.splitlines():
+    for raw in lines:
         line = raw.strip()
         if not line:
             flush()
             continue
-        level = infer_heading_level(line)
+        level = heading_level(line)
         if level is not None:
             flush()
             blocks.append(Block("heading", line, level=level))
@@ -209,7 +285,7 @@ def read_plain_text(text: str) -> list[Block]:
             flush()
         paragraph.append(line)
     flush()
-    return blocks
+    return _merge_legal_titles(blocks) if heading_level is legal_heading_level else blocks
 
 
 def infer_heading_level(line: str) -> int | None:
@@ -384,10 +460,28 @@ def _group_label(group: list[Section]) -> str:
 
 
 # ----------------------------------------------------------------------------- entry point
+def read_legal_pdf(path: Path) -> list[Block]:
+    """Structure for PDFs that are legal texts; other PDFs keep page-based splitting.
+
+    A PDF has no heading markup and wraps lines, so generic numbered-heading inference would take
+    wrapped clauses ("1. Nhà nước thu hồi đất trong các trường hợp") for headings. Legal texts
+    have unambiguous article headings, so only they are parsed structurally; for any other PDF
+    no blocks are returned and the page-based loader is used.
+    """
+    from pypdf import PdfReader
+
+    text = "\n".join((page.extract_text() or "") for page in PdfReader(str(path)).pages)
+    if not is_legal_text(text.splitlines()):
+        return []
+    return read_plain_text(text)
+
+
 def read_blocks(path: Path, captions: CaptionService | None = None) -> list[Block]:
     suffix = path.suffix.lower()
     if suffix == ".docx":
         return read_docx(path, captions)
+    if suffix == ".pdf":
+        return read_legal_pdf(path)
     text = path.read_text(encoding="utf-8", errors="replace")
     return read_markdown(text) if suffix == ".md" else read_plain_text(text)
 
