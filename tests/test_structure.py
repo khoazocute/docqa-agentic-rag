@@ -377,3 +377,13 @@ def test_signature_table_is_not_part_of_the_last_article(tmp_path):
     last_article = [s for s in sections if s.path and s.path[-1].startswith("Điều 4.")][-1]
     assert "CHỦ TỊCH" not in last_article.text()
     assert any(s.path == ["Phần ký ban hành"] for s in sections)
+
+
+def test_short_articles_are_never_merged_with_the_next_one():
+    sections = build_sections(read_plain_text(FAKE_LAW))
+    groups = merge_short_sections(sections, min_chars=10_000)  # everything is "short"
+    articles_per_group = [
+        sum(1 for s in g if s.path and s.path[-1].startswith("Điều")) for g in groups
+    ]
+    assert max(articles_per_group) == 1
+    assert articles_per_group.count(1) == 4  # Điều 1–4 each alone

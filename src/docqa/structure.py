@@ -436,10 +436,18 @@ def merge_short_sections(sections: list[Section], min_chars: int) -> list[list[S
 
     Captioned tables always stay on their own; short uncaptioned tables (cover pages, signature
     boxes) are merged like prose so they do not become tiny chunks that BM25 over-scores.
+    Legal articles ("Điều N.") also stay on their own, however short: a chunk that mixes two
+    articles cannot be cited precisely.
     """
     groups: list[list[Section]] = []
     current: list[Section] = []
     for section in sections:
+        if section.path and _ARTICLE_RE.match(section.path[-1]):
+            if current:
+                groups.append(current)
+                current = []
+            groups.append([section])
+            continue
         if section.is_table:
             if current:
                 groups.append(current)
