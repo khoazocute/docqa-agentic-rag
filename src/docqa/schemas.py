@@ -21,6 +21,25 @@ class Source(BaseModel):
     bm25_score: float | None = None
     cited: bool = False
     snippet: str
+    exact: bool = Field(
+        default=False, description="Retrieved because the question named it (e.g. 'Điều 63')."
+    )
+    # Legal texts only (empty otherwise): parsed from ``section``.
+    article: int | None = None
+    article_title: str | None = None
+    chapter: str | None = None
+    clauses: list[str] = Field(default_factory=list)
+    points: list[str] = Field(default_factory=list)
+    citation: str | None = Field(default=None, description="e.g. 'Điều 63, Khoản 2'.")
+
+
+class LegalArticle(BaseModel):
+    number: int
+    title: str
+    chapter: str = ""
+    group: str = ""
+    file: str
+    text: str = ""
 
 
 class QueryResult(BaseModel):

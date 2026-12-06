@@ -12,13 +12,23 @@ from starlette.concurrency import run_in_threadpool
 
 from docqa import __version__
 from docqa.engine import DocQAEngine, get_engine
-from docqa.schemas import ChatResponse, DocumentInfo, IndexStats, QueryResult, SyncReport
+from docqa.schemas import (
+    ChatResponse,
+    DocumentInfo,
+    IndexStats,
+    LegalArticle,
+    QueryResult,
+    SyncReport,
+)
 
 logger = logging.getLogger(__name__)
 
 
 class QueryRequest(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
+    chapter: int | None = Field(default=None, ge=1, description="Legal texts: search one chapter.")
+    article: int | None = Field(default=None, ge=1, description="Legal texts: search one article.")
+    top_k: int | None = Field(default=None, ge=1, le=20, description="Number of excerpts.")
 
 
 class ChatRequest(BaseModel):
@@ -79,7 +89,24 @@ def create_app(
     @app.post("/query", response_model=QueryResult, tags=["qa"])
     def query(body: QueryRequest, eng: DocQAEngine = Depends(engine)):
         """Stateless RAG: retrieve, then generate a cited answer."""
-        return run(eng.query, body.question)
+        return run(
+            lambda: eng.query(
+                body.question, chapter=body.chapter, article=body.article, top_k=body.top_k
+            )
+        )
+
+    @app.get("/legal/outline", tags=["legal"])
+    def legal_outline(eng: DocQAEngine = Depends(engine)) -> list[dict]:
+        """Chapters and their articles (empty when no legal text is indexed)."""
+        return run(eng.legal_outline)
+
+    @app.get("/legal/articles/{number}", response_model=LegalArticle, tags=["legal"])
+    def legal_article(number: int, eng: DocQAEngine = Depends(engine)):
+        """Full text of one article, e.g. for a "view the whole article" dialog."""
+        article = run(eng.legal_articles).get(number)
+        if article is None:
+            raise HTTPException(status_code=404, detail=f"Không có Điều {number}.")
+        return article
 
     @app.post("/chat", response_model=ChatResponse, tags=["qa"])
     async def chat(body: ChatRequest):

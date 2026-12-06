@@ -1,0 +1,7 @@
+# Suggested questions shown in the sidebar (one per line). Override with SUGGESTIONS_FILE.
+Điều 63 khoản 2 quy định gì?
+Thời hạn giao đất nông nghiệp cho cá nhân là bao nhiêu năm?
+Nhà tôi bị thu hồi hết đất ở thì có được bố trí chỗ ở mới không?
+Đất đang có tranh chấp có được cấp Giấy chứng nhận quyền sử dụng đất không?
+Bảng giá đất do cơ quan nào quyết định và định kỳ bao lâu một lần?
+Luật Đất đai mới có hiệu lực thi hành từ ngày nào?

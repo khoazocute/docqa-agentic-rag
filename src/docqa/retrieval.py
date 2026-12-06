@@ -63,6 +63,7 @@ class RetrievedChunk:
     score: float
     vector_score: float | None = None
     bm25_score: float | None = None
+    exact: bool = False  # found by the reference named in the question ("Điều 63 khoản 2")
 
     @property
     def text(self) -> str:

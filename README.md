@@ -9,6 +9,7 @@ It is built with **LlamaIndex** (ingestion, indexing, retrieval), **Google ADK**
 ## Highlights
 
 - **Structure-aware chunking** (headings, tables kept row by row, section path embedded with every chunk) raised retrieval **Hit@1 from 64% to 79%** on real Vietnamese documents.
+- **Legal-text mode** for Vietnamese statutes: chunks follow Chương › Mục › Điều › Khoản › Điểm, a question that names an article ("Điều 63 khoản 2") is answered from exactly that clause, and answers cite `[Điều 63, Khoản 2, Điểm a]` with a full-text view of the article.
 - **Hybrid retrieval** (BM25 + dense vectors, Reciprocal Rank Fusion) on a custom LlamaIndex retriever over Qdrant.
 - **Agentic RAG**: an ADK agent plans sub-questions, searches, re-searches and verifies its cited answer. LlamaIndex retrieval is exposed to it as tools.
 - **Grounded answers**: mandatory citations, a calibrated similarity gate, an LLM-as-judge check, and refusal when the documents are silent.
@@ -233,7 +234,9 @@ Changing the embedding model or any chunking setting triggers an automatic index
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/health`, `/stats` | Liveness and index statistics |
-| `POST` | `/query` | `{question}` → `{status, answer, sources[], reason, latency_ms}` |
+| `POST` | `/query` | `{question, chapter?, article?, top_k?}` → `{status, answer, sources[], reason, latency_ms}`. For legal texts each source also has `exact`, `article`, `chapter`, `clauses`, `points` and `citation` |
+| `GET` | `/legal/outline` | Chapters and their articles (empty when no legal text is indexed) |
+| `GET` | `/legal/articles/{n}` | Full text of article *n* |
 | `POST` | `/chat` | `{message, session_id?}` → agent answer, sources, the steps taken (tool, arguments, result) and the number of LLM calls; keeps the conversation per session |
 | `GET` | `/documents` | Indexed documents |
 | `POST` | `/documents` | Upload and index a file \* |

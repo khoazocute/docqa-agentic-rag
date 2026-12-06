@@ -14,12 +14,20 @@ from llama_index.core import VectorStoreIndex
 from llama_index.core.base.embeddings.base import BaseEmbedding
 from llama_index.core.llms import LLM
 from llama_index.core.node_parser import SentenceSplitter
-from llama_index.core.schema import BaseNode, Document, MetadataMode
+from llama_index.core.retrievers import BaseRetriever
+from llama_index.core.schema import BaseNode, Document, MetadataMode, QueryBundle
 
 from docqa.config import NOT_FOUND_MESSAGE, SUPPORTED_EXTENSIONS, Settings
 from docqa.documents import LoadResult, load_directory
 from docqa.images import Captioner, CaptionService, llm_captioner
 from docqa.injection import leaks_instructions, sanitize, strip_unknown_links
+from docqa.legal import (
+    LegalReference,
+    find_references,
+    matches,
+    parse_section,
+    source_fields,
+)
 from docqa.prompts import (
     QA_PROMPT,
     VERIFY_PROMPT,
@@ -35,11 +43,12 @@ from docqa.prompts import (
 )
 from docqa.providers import build_embed_model, build_llm
 from docqa.ratelimit import QuotaExhaustedError, is_rate_limited, retry_delay
-from docqa.retrieval import HybridRetriever, RetrievalResult
+from docqa.retrieval import HybridRetriever, RetrievalResult, RetrievedChunk, build_bm25
 from docqa.schemas import (
     AnswerCheck,
     DocumentInfo,
     IndexStats,
+    LegalArticle,
     Passage,
     PassageSearch,
     QueryResult,
@@ -48,6 +57,7 @@ from docqa.schemas import (
 )
 from docqa.semantic import SemanticSplitter
 from docqa.storage import IndexStorage
+from docqa.structure import build_sections, read_blocks
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +76,25 @@ _UNSAFE_FILENAME_CHARS = re.compile(r"[\\/:*?\"<>|\x00-\x1f]")
 
 def _elapsed_ms(start: float) -> float:
     return round((time.perf_counter() - start) * 1000, 1)
+
+
+def _section(node: BaseNode) -> str | None:
+    return (node.metadata or {}).get("section")
+
+
+def _source(node: BaseNode) -> str:
+    meta = node.metadata or {}
+    return meta.get("source") or meta.get("file_name") or "unknown"
+
+
+def _reading_order(node: BaseNode) -> tuple:
+    """Sort key putting chunks back in document order: file, part (section), offset."""
+    source, _, part = (node.ref_doc_id or "").rpartition("::")
+    return (
+        source or node.ref_doc_id or "",
+        int(part) if part.isdigit() else 0,
+        getattr(node, "start_char_idx", None) or 0,
+    )
 
 
 class DocQAEngine:
@@ -95,6 +124,9 @@ class DocQAEngine:
         self._auto_synced = False
         self._query_cache: OrderedDict[str, list[float]] = OrderedDict()
         self._cache_lock = threading.Lock()
+        self._nodes: list[BaseNode] = []  # every chunk, in reading order
+        self._subset_bm25: OrderedDict[tuple, BaseRetriever | None] = OrderedDict()
+        self._articles: dict[int, LegalArticle] | None = None
 
     # ------------------------------------------------------------------ models
     @property
@@ -209,11 +241,17 @@ class DocQAEngine:
         self._index = index
         self._manifest = manifest
         self._retriever = HybridRetriever.from_index(index, self.settings, self._embed_query)
+        self._nodes = sorted(index.docstore.docs.values(), key=_reading_order)
+        self._subset_bm25.clear()
+        self._articles = None
 
     def _invalidate(self) -> None:
         self._index = None
         self._retriever = None
         self._manifest = None
+        self._nodes = []
+        self._subset_bm25.clear()
+        self._articles = None
 
     def _embed_nodes(self, nodes: list[BaseNode]) -> None:
         """Embed before touching the index, so API failures cannot leave it half-updated."""
@@ -357,9 +395,7 @@ class DocQAEngine:
                     documents=len(documents),
                     chunks=len(docstore.docs),
                 )
-                self._retriever = HybridRetriever.from_index(
-                    index, self.settings, self._embed_query
-                )
+                self._activate(index, self._manifest)
         except Exception:
             # In-memory index may be partially modified: drop it, the persisted version is intact.
             self._invalidate()
@@ -422,12 +458,134 @@ class DocQAEngine:
         mode: str | None = None,
         top_k: int | None = None,
         source: str | None = None,
+        chapter: int | None = None,
+        article: int | None = None,
     ) -> RetrievalResult:
+        """Hybrid search, with two additions for legal texts.
+
+        * A question naming an article ("Điều 63 khoản 2 quy định gì?") is answered from that
+          article: matching chunks come first, flagged ``exact``; search fills the rest.
+        * ``chapter`` / ``article`` restrict the search to part of the text (BM25 over it).
+        """
         self.ensure_ready()
         retriever = self._retriever
         if retriever is None:
             return RetrievalResult(chunks=[])
-        return retriever.search(question, mode=mode, top_k=top_k, source=source)
+        top_k = top_k or self.settings.top_k
+
+        exact = self._exact_chunks(question, top_k, source=source)
+        if chapter is not None or article is not None:
+            scope = LegalReference(article=article, chapter=chapter)
+            pool = [n for n in self._nodes if matches(_section(n), scope)]
+            if source:
+                pool = [n for n in pool if _source(n) == source]
+            exact = [c for c in exact if matches(c.section, scope)]
+            ranked = self._rank_subset(question, pool, top_k, key=("scope", chapter, article))
+            result = RetrievalResult(chunks=ranked, best_vector_score=None)
+        else:
+            result = retriever.search(question, mode=mode, top_k=top_k, source=source)
+        if not exact:
+            return result
+        taken = {c.node.node_id for c in exact}
+        rest = [c for c in result.chunks if c.node.node_id not in taken]
+        # A named article is evidence enough: skip the low-similarity gate.
+        return RetrievalResult(chunks=(exact + rest)[:top_k], best_vector_score=None)
+
+    def _rank_subset(
+        self, question: str, pool: list[BaseNode], top_k: int, key: tuple
+    ) -> list[RetrievedChunk]:
+        """Rank a few chunks by BM25; chunks without matching terms follow in reading order."""
+        if not pool:
+            return []
+        if key not in self._subset_bm25:
+            self._subset_bm25[key] = build_bm25(pool, len(pool))
+            while len(self._subset_bm25) > 64:
+                self._subset_bm25.popitem(last=False)
+        bm25 = self._subset_bm25[key]
+        scores: dict[str, float] = {}
+        if bm25 is not None:
+            for hit in bm25.retrieve(QueryBundle(query_str=question)):
+                if (hit.score or 0) > 0:
+                    scores[hit.node.node_id] = float(hit.score)
+        order = {n.node_id: i for i, n in enumerate(pool)}
+        ranked = sorted(pool, key=lambda n: (-scores.get(n.node_id, 0.0), order[n.node_id]))
+        return [
+            RetrievedChunk(
+                node=n,
+                score=round(scores.get(n.node_id, 0.0), 6),
+                bm25_score=scores.get(n.node_id),
+            )
+            for n in ranked[:top_k]
+        ]
+
+    def _exact_chunks(
+        self, question: str, top_k: int, source: str | None = None
+    ) -> list[RetrievedChunk]:
+        """Chunks of the articles / clauses / points the question names, in reading order."""
+        refs = [r for r in find_references(question) if r.article is not None]
+        if not refs:
+            return []
+        per_ref: list[list[RetrievedChunk]] = []
+        for ref in refs:
+            pool = [n for n in self._nodes if matches(_section(n), ref)]
+            if source:
+                pool = [n for n in pool if _source(n) == source]
+            key = ("ref", ref.article, ref.clause, ref.point, source)
+            per_ref.append(self._rank_subset(question, pool, top_k, key=key))
+        # Round-robin so that "So sánh Điều 33 và Điều 34" gets both articles.
+        picked: dict[str, RetrievedChunk] = {}
+        for i in range(top_k):
+            for ranked in per_ref:
+                if i < len(ranked) and len(picked) < top_k:
+                    picked.setdefault(ranked[i].node.node_id, ranked[i])
+        position = {n.node_id: i for i, n in enumerate(self._nodes)}
+        chunks = sorted(picked.values(), key=lambda c: position.get(c.node.node_id, 0))
+        for chunk in chunks:
+            chunk.exact, chunk.score = True, 1.0
+        return chunks
+
+    # ------------------------------------------------------------- legal texts
+    def legal_articles(self) -> dict[int, LegalArticle]:
+        """Full text of every article of the indexed legal texts, parsed from the source files."""
+        self.ensure_ready()
+        with self._lock:
+            if self._articles is not None:
+                return self._articles
+            legal_sources = sorted(
+                {_source(n) for n in self._nodes if source_fields(_section(n)).get("article")}
+            )
+            articles: dict[int, LegalArticle] = {}
+            data_dir = Path(self.settings.data_dir)
+            for source in legal_sources:
+                path = data_dir / source
+                if not path.is_file():
+                    continue
+                for section in build_sections(read_blocks(path)) or []:
+                    fields = source_fields(section.label)
+                    number = fields.get("article")
+                    if number is None or number in articles:
+                        continue  # first occurrence wins when several laws are indexed
+                    parsed = parse_section(section.label)
+                    articles[number] = LegalArticle(
+                        number=number,
+                        title=parsed.article_title,
+                        chapter=" ".join([parsed.chapter, parsed.chapter_title]).strip(),
+                        group=parsed.group,
+                        file=source,
+                        text=section.text(),
+                    )
+            self._articles = dict(sorted(articles.items()))
+            return self._articles
+
+    def legal_outline(self) -> list[dict]:
+        """Chapters with their articles, for filters and navigation."""
+        chapters: dict[str, dict] = {}
+        for article in self.legal_articles().values():
+            entry = chapters.setdefault(
+                article.chapter or "—", {"chapter": article.chapter, "articles": []}
+            )
+            entry["articles"].append({"number": article.number, "title": article.title})
+        return list(chapters.values())
 
     # ---------------------------------------------------- agentic RAG primitives
     # The agent drives retrieval itself: it searches, reads the evidence, decides whether it is
@@ -584,7 +742,14 @@ class DocQAEngine:
             status="not_found", answer=NOT_FOUND_MESSAGE, reason=reason, latency_ms=latency
         )
 
-    def query(self, question: str) -> QueryResult:
+    def query(
+        self,
+        question: str,
+        *,
+        chapter: int | None = None,
+        article: int | None = None,
+        top_k: int | None = None,
+    ) -> QueryResult:
         question = (question or "").strip()
         if not question:
             raise ValueError("Câu hỏi không được để trống.")
@@ -592,7 +757,7 @@ class DocQAEngine:
         self.ensure_ready()  # one-off load/sync cost is not part of the query latency
         total_start = time.perf_counter()
         retrieval_start = time.perf_counter()
-        result = self.retrieve(question)
+        result = self.retrieve(question, top_k=top_k, chapter=chapter, article=article)
         latency = {"retrieval": _elapsed_ms(retrieval_start)}
 
         if not result.chunks:
@@ -639,6 +804,8 @@ class DocQAEngine:
                 bm25_score=round(chunk.bm25_score, 4) if chunk.bm25_score is not None else None,
                 cited=number in cited,
                 snippet=snippet(chunk.text),
+                exact=chunk.exact,
+                **source_fields(chunk.section),
             )
             for number, chunk in enumerate(result.chunks, start=1)
         ]

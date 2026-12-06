@@ -25,6 +25,7 @@ from google.genai import types
 from docqa.agent import INSTRUCTION, SECURITY_NOTE, build_agent
 from docqa.config import NOT_FOUND_MESSAGE, Settings
 from docqa.injection import GUARD_MESSAGE, leaks_instructions, strip_unknown_links
+from docqa.legal import source_fields
 from docqa.prompts import PASSAGE_CITATION_RE, expand_citation_groups, snippet
 from docqa.schemas import AgentStep, ChatResponse, Source
 
@@ -83,6 +84,7 @@ def renumber_citations(
                     score=p.get("score") or 0.0,
                     cited=True,
                     snippet=snippet(p.get("text", "")),
+                    **source_fields(p.get("section")),
                 )
             )
         return f"[{numbers[pid]}]"
