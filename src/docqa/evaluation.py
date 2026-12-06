@@ -45,6 +45,10 @@ class EvalCase:
     answer_keywords: list[str] = field(default_factory=list)
     # Free-form labels (e.g. "table", "section") used to break retrieval metrics down by group.
     tags: list[str] = field(default_factory=list)
+    # Where the answer is, for humans reviewing results (e.g. "Điều 63 khoản 1"), and why the
+    # question is in the set; neither is used for scoring.
+    reference: str = ""
+    note: str = ""
 
 
 def load_cases(path: Path) -> list[EvalCase]:
