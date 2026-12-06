@@ -9,6 +9,7 @@ chapter / article filters and suggested questions.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 from pathlib import Path
@@ -92,6 +93,18 @@ def render_steps(steps: list[dict], llm_calls: int = 0) -> None:
                 detail += f"  (chỉ trong `{args['document']}`)"
             st.markdown(f"{number}. **{label}** {detail}")
             st.caption(f"↳ {step.get('result', '')}")
+
+
+REWRITE_LABELS = {"rule": "theo ngữ cảnh hội thoại", "llm": "LLM viết lại theo hội thoại"}
+
+
+def render_memory(memory: dict) -> None:
+    """Show how a follow-up was understood ("còn khoản 2?" -> "Khoản 2 Điều 63 quy định gì?")."""
+    if memory.get("rewrite") in REWRITE_LABELS:
+        st.caption(
+            f"🔁 Hiểu câu hỏi là: *{_escape(memory['standalone_question'])}* "
+            f"({REWRITE_LABELS[memory['rewrite']]})"
+        )
 
 
 def render_answer(answer: str, sources: list[dict]) -> None:
@@ -186,7 +199,8 @@ def render_sync_report(report: dict) -> None:
 
 # ---------------------------------------------------------------- session state
 st.session_state.setdefault("messages", [])
-st.session_state.setdefault("session_id", None)
+st.session_state.setdefault("session_id", None)  # agent (ADK) session
+st.session_state.setdefault("rag_session_id", None)  # conversation memory of direct RAG
 st.session_state.setdefault("pending", None)
 st.session_state.setdefault("top_k", 6)
 outline = legal_outline()
@@ -200,8 +214,12 @@ def reset_filters() -> None:
 
 
 def new_conversation() -> None:
+    if st.session_state.rag_session_id:
+        with contextlib.suppress(Exception):  # forget the server-side memory too
+            api("DELETE", f"/conversation/{st.session_state.rag_session_id}")
     st.session_state.messages = []
     st.session_state.session_id = None
+    st.session_state.rag_session_id = None
 
 
 def ask(question: str) -> None:
@@ -225,8 +243,9 @@ with st.sidebar:
         "Chế độ",
         [DIRECT, AGENT],
         horizontal=True,
-        help="RAG trực tiếp: mỗi câu hỏi độc lập, dùng được bộ lọc. Agent: nhớ hội thoại, tự tìm "
-        "lại khi thiếu bằng chứng và tự kiểm tra câu trả lời.",
+        help="RAG trực tiếp: nhớ điều/khoản đang hỏi để hiểu câu hỏi nối tiếp ('còn khoản 2 "
+        "thì sao?'), dùng được bộ lọc; một lần gọi LLM mỗi câu. Agent: tự lập kế hoạch, tìm lại "
+        "khi thiếu bằng chứng và tự kiểm tra câu trả lời; nhiều lần gọi LLM hơn.",
     )
 
     chapter_number = article_number = None
@@ -298,6 +317,7 @@ for index, message in enumerate(st.session_state.messages):
         if message["role"] == "user":
             st.markdown(message["content"])
             continue
+        render_memory(message.get("memory") or {})
         render_answer(message["content"], message.get("sources", []))
         render_steps(message.get("steps", []), message.get("llm_calls", 0))
         render_sources(message.get("sources", []), index)
@@ -321,16 +341,24 @@ if question:
                 )
                 st.session_state.session_id = data["session_id"]
             else:
-                body = {"question": question, "top_k": top_k}
+                body = {
+                    "question": question,
+                    "top_k": top_k,
+                    "session_id": st.session_state.rag_session_id,
+                }
                 if chapter_number:
                     body["chapter"] = chapter_number
                 if article_number:
                     body["article"] = article_number
-                data = api("POST", "/query", json=body)
+                data = api("POST", "/conversation", json=body)
+                st.session_state.rag_session_id = data["session_id"]
             answer, sources = data["answer"], data.get("sources", [])
             steps, llm_calls = data.get("steps", []), data.get("llm_calls", 0)
+            memory = {k: data.get(k) for k in ("standalone_question", "rewrite", "focus")}
         except Exception as exc:
             answer, sources, steps, llm_calls = f"⚠️ Lỗi: {exc}", [], [], 0
+            memory = {}
+        render_memory(memory)
         render_answer(answer, sources)
         render_steps(steps, llm_calls)
         render_sources(sources, len(st.session_state.messages))
@@ -341,5 +369,6 @@ if question:
             "sources": sources,
             "steps": steps,
             "llm_calls": llm_calls,
+            "memory": memory,
         }
     )

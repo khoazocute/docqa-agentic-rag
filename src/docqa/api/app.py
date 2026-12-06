@@ -11,9 +11,12 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from docqa import __version__
+from docqa.conversation import ConversationService
 from docqa.engine import DocQAEngine, get_engine
 from docqa.schemas import (
     ChatResponse,
+    ConversationHistory,
+    ConversationResult,
     DocumentInfo,
     IndexStats,
     LegalArticle,
@@ -31,6 +34,11 @@ class QueryRequest(BaseModel):
     top_k: int | None = Field(default=None, ge=1, le=20, description="Number of excerpts.")
 
 
+class ConversationRequest(QueryRequest):
+    question: str = Field(min_length=1, max_length=2000)
+    session_id: str | None = Field(default=None, max_length=64)
+
+
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     session_id: str | None = Field(default=None, max_length=128)
@@ -39,6 +47,7 @@ class ChatRequest(BaseModel):
 def create_app(
     engine_provider: Callable[[], DocQAEngine] = get_engine,
     chat_provider: Callable[[], object] | None = None,
+    conversation_provider: Callable[[], ConversationService] | None = None,
 ) -> FastAPI:
     app = FastAPI(
         title="DocQA API",
@@ -59,6 +68,13 @@ def create_app(
 
                 chat_state["service"] = ChatService()
         return chat_state["service"]
+
+    def conversations(eng: DocQAEngine = Depends(engine)) -> ConversationService:
+        if "conversations" not in chat_state:
+            chat_state["conversations"] = (
+                conversation_provider() if conversation_provider else ConversationService(eng)
+            )
+        return chat_state["conversations"]
 
     def require_api_key(
         x_api_key: str | None = Header(default=None), eng: DocQAEngine = Depends(engine)
@@ -94,6 +110,34 @@ def create_app(
                 body.question, chapter=body.chapter, article=body.article, top_k=body.top_k
             )
         )
+
+    @app.post("/conversation", response_model=ConversationResult, tags=["qa"])
+    def conversation(body: ConversationRequest, conv: ConversationService = Depends(conversations)):
+        """Multi-turn RAG: follow-ups ("còn khoản 2 thì sao?") are rewritten into standalone
+        questions using the session's memory, then answered like /query. Omit session_id to
+        start a conversation; reuse the returned one for the next turns."""
+        return run(
+            lambda: conv.ask(
+                body.question,
+                body.session_id,
+                chapter=body.chapter,
+                article=body.article,
+                top_k=body.top_k,
+            )
+        )
+
+    @app.get("/conversation/{session_id}", response_model=ConversationHistory, tags=["qa"])
+    def conversation_history(session_id: str, conv: ConversationService = Depends(conversations)):
+        history = conv.history(session_id)
+        if history is None:
+            raise HTTPException(status_code=404, detail="Phiên hội thoại không tồn tại.")
+        return history
+
+    @app.delete("/conversation/{session_id}", tags=["qa"])
+    def conversation_forget(
+        session_id: str, conv: ConversationService = Depends(conversations)
+    ) -> dict[str, bool]:
+        return {"deleted": conv.forget(session_id)}
 
     @app.get("/legal/outline", tags=["legal"])
     def legal_outline(eng: DocQAEngine = Depends(engine)) -> list[dict]:

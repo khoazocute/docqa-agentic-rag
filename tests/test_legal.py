@@ -8,6 +8,7 @@ from docqa.legal import (
     render_citations,
     roman_to_int,
     source_fields,
+    specificity,
 )
 
 ART63_K2 = (
@@ -91,3 +92,10 @@ def test_render_citations():
     assert render_citations("Khác [3] và [9].", sources) == "Khác [3] và [9]."
     chip = render_citations("X [1].", sources, template=":blue-background[{}]")
     assert chip == "X :blue-background[Điều 63, Khoản 2]."
+
+
+def test_specificity_prefers_labelled_clauses():
+    lead_in = "Chương V THU HỒI ĐẤT > Điều 34. Thu hồi đất vì lợi ích quốc gia"
+    ref = LegalReference(34, "1", "e")
+    assert matches(lead_in, ref) and matches(ART34_K1, ref)
+    assert specificity(ART34_K1, ref) > specificity(lead_in, ref)

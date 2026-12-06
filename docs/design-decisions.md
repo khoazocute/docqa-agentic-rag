@@ -149,3 +149,15 @@ The broader lesson is that unit tests with fake models proved the plumbing, but 
 ## 17. A first CI run on Linux found a security check that Windows never triggers
 
 All tests passed on Windows, including in a fresh virtualenv, but one failed on the GitHub runner with `LookupError`. The traceback (surfaced as a public annotation, because job logs need sign-in) showed NLTK 3.10.4 *refusing* the sentence-tokenizer data LlamaIndex bundles in `site-packages`: the runner's tool cache is writable by other accounts, and NLTK no longer loads data from such directories, since a planted file would be trusted. Windows has no such permission check, and the developer machine also had an older NLTK. The fix is environmental and applies to deployment too: Docker and CI set `NLTK_DATA` to a folder only its owner can write and pre-download `stopwords` and `punkt_tab` at build time (no runtime download), and `nltk` is now pinned. Lesson: "works on my machine" included an unpinned transitive dependency and an OS-specific security behaviour; a clean Linux CI run is what exposed both.
+
+## 18. Conversation memory: rewrite the question, never feed history as evidence
+
+- **Problem.** In a legal chat most follow-ups are elliptical: "còn khoản 2 thì sao?", "điểm d nói gì?", "trường hợp đó có được bồi thường không?". Retrieved as written they find nothing useful (33% Hit@1 on our multi-turn set).
+- **Design.** Query rewriting, not answer-time history:
+  - a *focus* (article, clause) is kept per session: the first article named in the question, else the article of the cited evidence;
+  - rules resolve bare references against it ("khoản 2" → "Khoản 2 Điều 63", "điều này", "khoản đó", "điểm d" → "Điểm d khoản 2 Điều 63"). They are free, deterministic and testable, and cover the most frequent legal follow-ups;
+  - only when the question still depends on context (pronouns, "còn …", very short) does an LLM rewrite it from the last turns, a list of older questions and the focus. The prompt forbids answering and forbids attaching article numbers the user did not refer to; the evaluation caught the model adding "Khoản 6 Điều 76" to a question about another clause, which forced the wrong exact lookup;
+  - the answer prompt sees the standalone question and retrieved excerpts only. An earlier wrong answer can therefore never be cited as evidence, and the existing grounding and injection defences apply unchanged.
+- **Storage.** SQLite (`storage/conversations.sqlite`), sessions expire after `SESSION_TTL_HOURS`; it survives API restarts without a separate service. Unknown or expired session ids start a new conversation rather than failing.
+- **Measured, with error analysis.** Rules raise follow-up Hit@1 from 33% to 67%; the LLM fallback to 71% (75% Hit@6). Every remaining rule failure began with a first question that retrieved the wrong article, so memory faithfully followed a wrong focus: after a correct first turn, 11 of 12 follow-ups are resolved. The evaluation also found a rule bug ("còn điểm c?" losing the point when the focus had no clause), now covered by a test.
+

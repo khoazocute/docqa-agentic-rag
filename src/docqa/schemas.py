@@ -50,6 +50,31 @@ class QueryResult(BaseModel):
     latency_ms: dict[str, float] = Field(default_factory=dict)
 
 
+class ConversationResult(QueryResult):
+    """A /query answer within a conversation: the follow-up is rewritten before retrieval."""
+
+    session_id: str
+    question: str = Field(description="The message as the user wrote it.")
+    standalone_question: str = Field(description="What was actually retrieved and answered.")
+    rewrite: Literal["none", "rule", "llm"] = "none"
+    focus: str | None = Field(default=None, description="What the conversation is about now.")
+
+
+class ConversationTurn(BaseModel):
+    question: str
+    standalone_question: str
+    rewrite: str
+    answer: str
+    status: str
+    citations: list[str] = Field(default_factory=list)
+
+
+class ConversationHistory(BaseModel):
+    session_id: str
+    focus: str | None = None
+    turns: list[ConversationTurn] = Field(default_factory=list)
+
+
 class SyncReport(BaseModel):
     mode: Literal["sync", "rebuild"]
     added: list[str] = Field(default_factory=list)

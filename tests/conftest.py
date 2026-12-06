@@ -83,6 +83,8 @@ class FakeLLM(CustomLLM):
 
     prompts: list[str] = Field(default_factory=list)
     forced_answer: str | None = None
+    # Follow-up rewriting: reply for the condense prompt (None: echo the question unchanged).
+    condensed: str | None = None
 
     @property
     def metadata(self) -> LLMMetadata:
@@ -91,6 +93,9 @@ class FakeLLM(CustomLLM):
     @llm_completion_callback()
     def complete(self, prompt: str, formatted: bool = False, **kwargs: Any) -> CompletionResponse:
         self.prompts.append(prompt)
+        if "Câu hỏi độc lập:" in prompt:
+            last = prompt.rsplit("Câu hỏi cuối:", 1)[1].splitlines()[0].strip()
+            return CompletionResponse(text=self.condensed or last)
         if "KIỂM TRA câu trả lời" in prompt:
             return CompletionResponse(text=self._verify(prompt))
         if self.forced_answer is not None:

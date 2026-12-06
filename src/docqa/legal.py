@@ -207,6 +207,17 @@ def find_references(question: str) -> list[LegalReference]:
     return refs
 
 
+def specificity(label: str | None, ref: LegalReference) -> int:
+    """How precisely a matching chunk is labelled for the reference (higher is more precise).
+
+    An article split into clauses can have a chunk labelled with the article only (its lead-in
+    sentence). It matches "khoản 2" like a whole-article chunk would, so callers keep only the
+    most specific matches: labelled clause chunks beat it when they exist.
+    """
+    section = parse_section(label)
+    return int(bool(ref.clause and section.clauses)) + int(bool(ref.point and section.points))
+
+
 def matches(label: str | None, ref: LegalReference) -> bool:
     """Whether a chunk with this section label is part of the referenced text."""
     section = parse_section(label)

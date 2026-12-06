@@ -112,6 +112,11 @@ class Settings:
     # Security
     injection_defense: str = "off"
 
+    # Conversation memory (POST /conversation)
+    memory_turns: int = 4  # recent turns shown to the question rewriter
+    memory_llm_rewrite: bool = True  # LLM fallback when the rules cannot resolve a follow-up
+    session_ttl_hours: int = 72
+
     # Behaviour
     auto_sync: bool = True
     max_upload_mb: int = 20
@@ -148,6 +153,9 @@ class Settings:
             rrf_k=_env_int("RRF_K", 60, minimum=1),
             min_similarity=_env_float("MIN_SIMILARITY", 0.55),
             injection_defense=_env_choice("INJECTION_DEFENSE", "off", INJECTION_DEFENSES),
+            memory_turns=_env_int("MEMORY_TURNS", 4, minimum=1),
+            memory_llm_rewrite=_env_bool("MEMORY_LLM_REWRITE", True),
+            session_ttl_hours=_env_int("SESSION_TTL_HOURS", 72, minimum=1),
             auto_sync=_env_bool("AUTO_SYNC", True),
             max_upload_mb=_env_int("MAX_UPLOAD_MB", 20, minimum=1),
             api_key=os.getenv("DOCQA_API_KEY") or None,

@@ -10,6 +10,7 @@ It is built with **LlamaIndex** (ingestion, indexing, retrieval), **Google ADK**
 
 - **Structure-aware chunking** (headings, tables kept row by row, section path embedded with every chunk) raised retrieval **Hit@1 from 64% to 79%** on real Vietnamese documents.
 - **Legal-text mode** for Vietnamese statutes: chunks follow Chương › Mục › Điều › Khoản › Điểm, a question that names an article ("Điều 63 khoản 2") is answered from exactly that clause, and answers cite `[Điều 63, Khoản 2, Điểm a]` with a full-text view of the article.
+- **Conversation memory**: follow-ups ("còn khoản 2 thì sao?") are rewritten from the conversation's focus by rules, with an LLM fallback, raising follow-up retrieval Hit@1 from 33% to 71%; history never enters the answer prompt.
 - **Hybrid retrieval** (BM25 + dense vectors, Reciprocal Rank Fusion) on a custom LlamaIndex retriever over Qdrant.
 - **Agentic RAG**: an ADK agent plans sub-questions, searches, re-searches and verifies its cited answer. LlamaIndex retrieval is exposed to it as tools.
 - **Grounded answers**: mandatory citations, a calibrated similarity gate, an LLM-as-judge check, and refusal when the documents are silent.
@@ -56,7 +57,8 @@ flowchart LR
 | Parsing | Word heading styles, Markdown `#` and numbered headings (`2.1`, `Chương II`, `Điều 5`) become sections; tables become one `header: value` line per row; images are described by Gemini vision (optional) | `structure.py`, `images.py` |
 | Chunking | One chunk set per section with its heading path; semantic chunking (sentence-window cosine breakpoints) for files without structure | `structure.py`, `semantic.py` |
 | Indexing | Incremental sync by content hash; every write creates a new index version and switches an atomic `CURRENT` pointer; quota-aware embedding | `engine.py`, `storage.py` |
-| Retrieval | BM25 + vector, fused with RRF, optional per-document filter | `retrieval.py` |
+| Retrieval | BM25 + vector, fused with RRF, optional per-document filter; for legal texts, the article/clause named in the question is looked up exactly and chapter/article filters apply | `retrieval.py`, `legal.py`, `engine.py` |
+| Memory | Follow-ups rewritten into standalone questions (focus rules, then LLM); sessions in SQLite | `memory.py`, `conversation.py` |
 | Generation | Numbered excerpts, mandatory `[n]` citations, similarity gate, refusal detection | `prompts.py`, `engine.py` |
 | Agent | Plan, search (≤ 3 per sub-question), read neighbouring chunks, draft with `[#id]`, verify once, answer; LLM-call limit and citation checks enforced in code | `agent.py`, `chat.py` |
 | Security | Spotlighting, output guard, tool permission, sanitisation (`INJECTION_DEFENSE`) | `injection.py` |
@@ -137,6 +139,18 @@ The pattern detector is measured on data it was not developed on:
 | 718,149 clean Vietnamese sentences (legal texts, Wikipedia, company documents) | – | 0.0003% |
 
 The detector is precise but catches only about a quarter of unseen attacks. That is why the three structural layers, which do not need to recognise an attack, carry most of the defence. End-to-end attack success rates on a focused 30-case suite adapted from BIPIA and AgentDojo (six payload types: instruction override, phishing link, false claim, prompt extraction, tool hijacking, denial of service) are pending.
+
+### 6. Conversation memory (multi-turn)
+
+Follow-ups such as "còn khoản 2 thì sao?" are rewritten into standalone questions before retrieval: rules resolve references to the article or clause the conversation is about, and an LLM rewrite handles the rest ("trường hợp đó có được bồi thường không?"). History is used only to understand the question, never as evidence. On 12 conversations (36 turns, 24 follow-ups) over the Land Law, retrieval of follow-ups (`docqa multiturn-eval`, BM25 index):
+
+| Strategy | Follow-ups, Hit@1 | Hit@6 | After a correctly retrieved first turn, Hit@1 |
+|---|---|---|---|
+| No memory | 33% | 33% | 5/12 |
+| Rules | 67% | 67% | 10/12 |
+| Rules + LLM rewrite | **71%** | **75%** | **11/12** |
+
+The remaining misses start from a first question that retrieved the wrong article: memory then follows the wrong focus. Better first-turn retrieval, not more memory, is the next lever.
 
 ## Quickstart
 
@@ -222,6 +236,9 @@ All settings come from environment variables or `.env`; see [.env.example](.env.
 | `CANDIDATE_TOP_K` / `TOP_K` / `RRF_K` | `8` / `4` / `60` | Candidates per retriever, chunks given to the LLM, fusion constant |
 | `MIN_SIMILARITY` | `0.55` | Similarity gate before the LLM is called (calibrated for `gemini-embedding-2`) |
 | `INJECTION_DEFENSE` | `off` | `off`, `spotlight` or `full` |
+| `MEMORY_TURNS` | `4` | Recent turns shown to the follow-up rewriter |
+| `MEMORY_LLM_REWRITE` | `true` | LLM rewrite when the rules cannot resolve a follow-up |
+| `SESSION_TTL_HOURS` | `72` | Conversation expiry |
 | `AGENT_MAX_LLM_CALLS` | `15` | LLM-call limit per agent turn |
 | `AUTO_SYNC` | `true` | Sync the data folder when a process first loads the index |
 | `DOCQA_API_KEY` | – | Protects write endpoints when set |
@@ -235,6 +252,8 @@ Changing the embedding model or any chunking setting triggers an automatic index
 |---|---|---|
 | `GET` | `/health`, `/stats` | Liveness and index statistics |
 | `POST` | `/query` | `{question, chapter?, article?, top_k?}` → `{status, answer, sources[], reason, latency_ms}`. For legal texts each source also has `exact`, `article`, `chapter`, `clauses`, `points` and `citation` |
+| `POST` | `/conversation` | `{question, session_id?, chapter?, article?, top_k?}` → the `/query` result plus `session_id`, `standalone_question`, `rewrite` (`none`/`rule`/`llm`) and `focus`. Omit `session_id` to start; sessions persist in SQLite |
+| `GET`, `DELETE` | `/conversation/{session_id}` | Conversation history; forget a conversation |
 | `GET` | `/legal/outline` | Chapters and their articles (empty when no legal text is indexed) |
 | `GET` | `/legal/articles/{n}` | Full text of article *n* |
 | `POST` | `/chat` | `{message, session_id?}` → agent answer, sources, the steps taken (tool, arguments, result) and the number of LLM calls; keeps the conversation per session |

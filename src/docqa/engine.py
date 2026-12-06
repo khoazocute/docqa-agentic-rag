@@ -27,6 +27,7 @@ from docqa.legal import (
     matches,
     parse_section,
     source_fields,
+    specificity,
 )
 from docqa.prompts import (
     QA_PROMPT,
@@ -530,6 +531,8 @@ class DocQAEngine:
             pool = [n for n in self._nodes if matches(_section(n), ref)]
             if source:
                 pool = [n for n in pool if _source(n) == source]
+            best = max((specificity(_section(n), ref) for n in pool), default=0)
+            pool = [n for n in pool if specificity(_section(n), ref) == best]
             key = ("ref", ref.article, ref.clause, ref.point, source)
             per_ref.append(self._rank_subset(question, pool, top_k, key=key))
         # Round-robin so that "So sánh Điều 33 và Điều 34" gets both articles.

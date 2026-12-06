@@ -129,6 +129,20 @@ def main(argv: list[str] | None = None) -> int:
     qa.add_argument("--delay", type=float, default=0.0, help="Seconds between questions")
     qa.add_argument("--out", type=Path, default=Path("eval/results"))
 
+    mt = sub.add_parser(
+        "multiturn-eval",
+        help="Follow-up retrieval with and without conversation memory (legal datasets)",
+    )
+    mt.add_argument(
+        "dataset",
+        type=Path,
+        nargs="?",
+        default=Path("eval/legal/multiturn_luat_dat_dai_2026.jsonl"),
+    )
+    mt.add_argument("--strategies", default="none,rules", help="none,rules,rules+llm")
+    mt.add_argument("--top-k", type=int, default=6)
+    mt.add_argument("--out", type=Path, default=Path("eval/results"))
+
     serve = sub.add_parser("serve", help="Run the REST API")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
@@ -180,6 +194,8 @@ def main(argv: list[str] | None = None) -> int:
                 page = f" (trang {source.page})" if source.page else ""
                 print(f" {mark}[{source.id}] {source.file}{page}  score={source.score}")
             print(f"\nstatus={result.status} latency={result.latency_ms}")
+    elif args.command == "multiturn-eval":
+        return _multiturn_eval(engine, args, parser)
     elif args.command == "eval":
         from docqa.evaluation import run_evaluation, summary
 
@@ -202,6 +218,32 @@ def main(argv: list[str] | None = None) -> int:
         )
         _print(summary(report))
         print(f"\nReport: {report.get('written_to')}")
+    return 0
+
+
+def _multiturn_eval(engine, args, parser) -> int:
+    import json
+    import time
+    from dataclasses import asdict
+
+    from docqa.multiturn_eval import STRATEGIES, load_conversations, run_strategy, summarize
+
+    strategies = [x.strip() for x in args.strategies.split(",") if x.strip()]
+    if invalid := set(strategies) - set(STRATEGIES):
+        parser.error(f"unknown strategies: {invalid}")
+    conversations = load_conversations(args.dataset)
+    report = {"dataset": str(args.dataset), "top_k": args.top_k, "strategies": {}}
+    for strategy in strategies:
+        results = run_strategy(engine, conversations, strategy, args.top_k)
+        report["strategies"][strategy] = {
+            "summary": summarize(results),
+            "turns": [asdict(r) for r in results],
+        }
+        _print({strategy: report["strategies"][strategy]["summary"]})
+    args.out.mkdir(parents=True, exist_ok=True)
+    path = args.out / f"multiturn-{time.strftime('%Y%m%d-%H%M%S')}.json"
+    path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"\nReport: {path}")
     return 0
 
 
