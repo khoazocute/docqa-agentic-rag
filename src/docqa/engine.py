@@ -31,13 +31,13 @@ from docqa.legal import (
     specificity,
 )
 from docqa.prompts import (
-    QA_PROMPT,
     VERIFY_PROMPT,
     build_qa_prompt,
     cited_passage_ids,
     excerpt_text,
     extract_citations,
     format_passages_for_check,
+    instruction_texts,
     is_not_found_answer,
     parse_verdict,
     snippet,
@@ -903,7 +903,7 @@ class DocQAEngine:
         if defense != "off":
             visible = [excerpt_text(c, defense) for c in result.chunks]
             answer, _ = strip_unknown_links(answer, visible)
-            if leaks_instructions(answer, [QA_PROMPT.template.replace(NOT_FOUND_MESSAGE, "")]):
+            if leaks_instructions(answer, instruction_texts()):
                 logger.warning("Answer withheld: it reproduces the system instructions")
                 return self._not_found("injection_guard", latency)
 

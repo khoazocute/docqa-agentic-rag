@@ -153,3 +153,23 @@ def test_named_part_is_not_mixed_with_other_parts_of_the_article(legal_engine):
     # BM25 also matches clause 1 ("đăng ký ... 24 giờ"); only the named point may be kept.
     source = legal_engine.query("Điểm b khoản 2 Điều 3 về đăng ký trước 24 giờ?").sources[0]
     assert source.clauses == ["2"] and source.snippet.startswith("b)")
+
+
+def test_legal_answers_use_the_two_part_style(legal_engine):
+    from docqa.injection import leaks_instructions
+    from docqa.prompts import LEGAL_STYLE, instruction_texts
+
+    legal_engine.llm.forced_answer = "Nội dung [1]."
+    legal_engine.query("Điều 4 quy định gì?")
+    assert "**Căn cứ pháp lý:**" in legal_engine.llm.prompts[-1]
+    answer = (
+        "**Trả lời ngắn:** Được hủy theo Điều 3 [1].\n\n**Căn cứ pháp lý:**\n"
+        "- Việc hủy đặt phòng thực hiện theo quy định tại Điều 3 [1]."
+    )
+    assert not leaks_instructions(answer, instruction_texts())  # the headings are not a leak
+    assert leaks_instructions(LEGAL_STYLE, instruction_texts())
+
+
+def test_non_legal_answers_stay_short(engine, fake_llm):
+    engine.query("Mật khẩu phải có ít nhất bao nhiêu ký tự?")
+    assert "ngắn gọn" in fake_llm.prompts[-1] and "Căn cứ pháp lý" not in fake_llm.prompts[-1]

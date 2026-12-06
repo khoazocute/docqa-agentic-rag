@@ -169,3 +169,7 @@ All tests passed on Windows, including in a fresh virtualenv, but one failed on 
 - **Named parts stay pure.** When the question names a clause or point, that article's source keeps only the named part. Otherwise search also merged Điều 63 khoản 1 into "Điểm d khoản 2 Điều 63", and the snippet started at the wrong "d)". The snippet now starts at the point that was asked.
 - **Scope.** Only the answer path groups; `retrieve` and the retrieval evaluations stay chunk-level, so earlier numbers remain comparable. `GROUP_BY_ARTICLE=false` restores chunk-level sources.
 
+## 20. Legal answers: short answer, then the legal basis with conditions and next steps
+
+For "Hai nhà hàng xóm tranh chấp ranh đất, chưa ai có sổ đỏ thì nộp đơn ở đâu?" the answer was correct but incomplete: it named Điều 100 khoản 2 and Điều 99 khoản 2 but left out khoản 3 (the chairman of the commune decides; if a party disagrees, it sues or asks the provincial chairman, whose decision is final), although khoản 3 had been retrieved. The cause was the prompt's "ngắn gọn" rule, written for company documents. Legal excerpts now get a two-part style: **Trả lời ngắn** (one to three sentences) and **Căn cứ pháp lý** (one bullet per relevant provision, with conditions, exceptions and the next step when the excerpts contain them). Other documents keep the short style. The style text is added to the prompt-extraction guard, and a test checks that the headings themselves do not trigger it.
+
