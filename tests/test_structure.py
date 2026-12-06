@@ -348,3 +348,32 @@ def test_legal_docx_without_heading_styles_is_structured(tmp_path):
 def test_non_legal_text_still_uses_numbered_headings():
     blocks = read_plain_text("1. Giới thiệu\nNội dung.\n\n2. Kết luận\nHết.")
     assert [b.text for b in blocks if b.kind == "heading"] == ["1. Giới thiệu", "2. Kết luận"]
+
+
+def test_long_article_titles_and_multi_line_chapter_titles():
+    long_title = "Điều 105. Sửa đổi, bổ sung điểm a khoản 2a Điều 45 của Luật Mẫu " + "x" * 250
+    assert legal_heading_level(long_title) == 4
+    text = (
+        "Chương X\nĐIỀU TRA, ĐÁNH GIÁ ĐẤT ĐAI; BẢO VỆ, CẢI TẠO, PHỤC HỒI ĐẤT; "
+        + "THỐNG KÊ, KIỂM KÊ ĐẤT ĐAI; " * 6
+        + "\nĐiều 1. A\nNội dung.\nĐiều 2. B\nNội dung.\nĐiều 3. C\nNội dung."
+    )
+    heading = next(b.text for b in read_plain_text(text) if b.kind == "heading")
+    assert heading.startswith("Chương X ĐIỀU TRA, ĐÁNH GIÁ ĐẤT ĐAI;") and len(heading) > 150
+
+
+def test_signature_table_is_not_part_of_the_last_article(tmp_path):
+    docx = pytest.importorskip("docx")
+    document = docx.Document()
+    for line in FAKE_LAW.splitlines():
+        if line.strip():
+            document.add_paragraph(line)
+    table = document.add_table(rows=1, cols=2)
+    table.cell(0, 1).text = "CHỦ TỊCH QUỐC HỘI\n\nNguyễn Văn A"
+    document.save(str(tmp_path / "luat.docx"))
+
+    sections = build_sections(read_docx(tmp_path / "luat.docx"))
+
+    last_article = [s for s in sections if s.path and s.path[-1].startswith("Điều 4.")][-1]
+    assert "CHỦ TỊCH" not in last_article.text()
+    assert any(s.path == ["Phần ký ban hành"] for s in sections)

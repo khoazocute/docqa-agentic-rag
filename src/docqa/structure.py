@@ -65,6 +65,14 @@ _LEGAL_STRICT_RE = re.compile(
     re.IGNORECASE,
 )
 LEGAL_MIN_ARTICLES = 3
+# Article titles can be long ("Điều 105. Sửa đổi, bổ sung điểm a khoản 2a Điều 45 của Luật ..."
+# runs past 300 characters); "Điều N." at the start of a paragraph is unambiguous in legal text.
+MAX_LEGAL_HEADING_CHARS = 600
+MAX_LEGAL_TITLE_CHARS = 400
+# Signature block closing a legal text ("CHỦ TỊCH QUỐC HỘI", "TM. CHÍNH PHỦ", "Nơi nhận:").
+_SIGNATURE_RE = re.compile(
+    r"^(?:(?:PHÓ\s+)?CHỦ TỊCH(?:\s+QUỐC HỘI|\s+NƯỚC)?|TM\.\s|KT\.\s|Nơi nhận\s*:)"
+)
 
 
 def is_legal_text(lines: list[str]) -> bool:
@@ -75,7 +83,7 @@ def is_legal_text(lines: list[str]) -> bool:
 def legal_heading_level(line: str) -> int | None:
     """Phần=1, Chương=2, Mục=3, Điều=4 for a legal heading line; clauses are never headings."""
     line = line.strip()
-    if len(line) > MAX_HEADING_CHARS:
+    if len(line) > MAX_LEGAL_HEADING_CHARS:
         return None
     match = _LEGAL_STRICT_RE.match(line)
     if not match:
@@ -85,19 +93,23 @@ def legal_heading_level(line: str) -> int | None:
 
 
 def _is_title_line(text: str) -> bool:
-    """A chapter title on its own line, e.g. "QUY ĐỊNH CHUNG" (mostly upper case, short)."""
+    """A chapter title on its own line, e.g. "QUY ĐỊNH CHUNG" (mostly upper case)."""
     letters = [c for c in text if c.isalpha()]
     return (
         bool(letters)
-        and len(text) <= MAX_HEADING_CHARS
+        and len(text) <= MAX_LEGAL_TITLE_CHARS
         and (sum(c.isupper() for c in letters) / len(letters) > 0.8)
     )
 
 
 def _merge_legal_titles(blocks: list[Block]) -> list[Block]:
-    """Join "Chương I" with its title on the next line: "Chương I QUY ĐỊNH CHUNG"."""
+    """Join "Chương I" with its title on the next line ("Chương I QUY ĐỊNH CHUNG"), collapse
+    line breaks inside headings, and give the closing signature block its own section so it is
+    not cited as part of the last article."""
     merged: list[Block] = []
     for block in blocks:
+        if block.kind == "heading":
+            block.text = " ".join(block.text.split())
         previous = merged[-1] if merged else None
         bare = (
             previous is not None
@@ -106,8 +118,16 @@ def _merge_legal_titles(blocks: list[Block]) -> list[Block]:
             and _LEGAL_STRICT_RE.fullmatch(previous.text.strip()) is not None
         )
         if bare and block.kind in ("paragraph", "heading") and _is_title_line(block.text):
-            previous.text = f"{previous.text} {block.text}"
+            previous.text = f"{previous.text} {' '.join(block.text.split())}"
             continue
+        cells = (
+            [c.strip() for row in block.rows for c in row]
+            if block.kind == "table"
+            else [block.text.strip()]
+        )
+        if block.kind in ("paragraph", "table") and any(_SIGNATURE_RE.match(c) for c in cells):
+            # Signatures are often laid out in a table; either way they get their own section.
+            merged.append(Block("heading", "Phần ký ban hành", level=1))
         merged.append(block)
     return merged
 
