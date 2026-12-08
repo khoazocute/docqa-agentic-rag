@@ -174,7 +174,8 @@ docqa ask "Điều 63 khoản 1 quy định những trường hợp nào phải 
 | Interface | Command |
 |---|---|
 | REST API (docs at `/docs`) | `docqa serve` → http://127.0.0.1:8000 |
-| Chat UI | `streamlit run ui/streamlit_app.py` → http://localhost:8501 (needs the API) |
+| Web chat | `docqa web` → http://localhost:8501. Set `--api-url` if the API uses a different port. The API also serves the chat on its root URL. |
+| Streamlit UI (includes document management) | `streamlit run ui/streamlit_app.py --server.port 8502` → http://localhost:8502 |
 | Docker Compose (Qdrant, Ollama, API, UI) | `docker compose up --build` (mounts `./data`; pulls `bge-m3` on first start) |
 
 With `VECTOR_STORE=qdrant` in embedded mode only one process can open `storage/` at a time: stop the API and the UI before running a CLI command, or point `STORAGE_DIR` at a copy.

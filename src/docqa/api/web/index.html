@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Hỏi đáp Luật Đất đai</title>
+  <link rel="stylesheet" href="./web/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-badge">⚖️</div>
+        <div>
+          <h1>Luật Đất đai 2026</h1>
+          <p class="subtitle">Trợ lý tra cứu văn bản</p>
+        </div>
+      </div>
+
+      <div id="health-pill" class="health-pill loading" role="status">
+        <span class="dot"></span>
+        <span id="health-text">Đang kiểm tra kết nối...</span>
+      </div>
+
+      <section class="panel">
+        <h2>Bộ lọc phạm vi</h2>
+        <div class="field">
+          <label for="filter-chuong">Chương</label>
+          <select id="filter-chuong">
+            <option value="">Tất cả chương</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="filter-dieu">Điều</label>
+          <select id="filter-dieu">
+            <option value="">Tất cả điều</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="filter-topk">Số trích đoạn (Top-K)</label>
+          <select id="filter-topk">
+            <option value="4">4 trích đoạn</option>
+            <option value="6" selected>6 trích đoạn (Mặc định)</option>
+            <option value="8">8 trích đoạn</option>
+            <option value="10">10 trích đoạn</option>
+          </select>
+        </div>
+
+        <div class="btn-row">
+          <button type="button" id="btn-reset-filters" class="btn secondary">Đặt lại bộ lọc</button>
+          <button type="button" id="btn-new-chat" class="btn primary-outline">Cuộc trò chuyện mới</button>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Câu hỏi gợi ý</h2>
+        <div id="preset-list" class="preset-list">
+          <button type="button" class="preset-chip" data-query="Luật Đất đai có hiệu lực thi hành từ ngày nào?">
+            Luật có hiệu lực từ khi nào?
+          </button>
+          <button type="button" class="preset-chip" data-query="Các trường hợp Nhà nước thu hồi đất để phát triển kinh tế - xã hội vì lợi ích quốc gia, công cộng là gì?">
+            Các trường hợp thu hồi đất
+          </button>
+          <button type="button" class="preset-chip" data-query="Giải thích khái niệm bồi thường về đất, giá đất và chuyển mục đích sử dụng đất?">
+            Giải thích từ ngữ: bồi thường, giá đất
+          </button>
+          <button type="button" class="preset-chip" data-query="Căn cứ tính tiền sử dụng đất, tiền thuê đất và thời điểm định giá đất được quy định như thế nào?">
+            Căn cứ tính tiền &amp; thời điểm định giá đất
+          </button>
+          <button type="button" class="preset-chip" data-query="Thời hạn sử dụng đất ổn định lâu dài và đất sử dụng có thời hạn được quy định ra sao?">
+            Thời hạn sử dụng đất
+          </button>
+          <button type="button" class="preset-chip" data-query="Quy định chuyển tiếp về quy hoạch sử dụng đất, thu hồi đất và bồi thường tái định cư?">
+            Quy định chuyển tiếp
+          </button>
+        </div>
+      </section>
+    </aside>
+
+    <main class="chat-main">
+      <header class="chat-header">
+        <div>
+          <span class="doc-tag">Structure-aware RAG</span>
+          <span id="active-filter-badge" class="filter-badge" hidden></span>
+        </div>
+        <span id="session-label" class="session-label">Phiên: #1</span>
+      </header>
+
+      <div id="chat-messages" class="chat-messages" role="log" aria-label="Hội thoại">
+        <div id="welcome-card" class="welcome-card">
+          <h2>Tra cứu Luật Đất đai</h2>
+          <p>
+            Hỏi về văn bản đã lập chỉ mục và xem căn cứ theo <strong>Điều, Khoản, Điểm</strong>.
+            Bạn có thể lọc phạm vi tra cứu hoặc hỏi tiếp dựa trên nội dung hội thoại.
+          </p>
+          <p class="subtitle">Thông tin mang tính tham khảo và không thay thế tư vấn pháp lý.</p>
+        </div>
+      </div>
+
+      <form id="chat-form" class="chat-composer">
+        <textarea
+          id="chat-input"
+          rows="2"
+          placeholder="Nhập câu hỏi về Luật Đất đai…"
+          aria-label="Câu hỏi của bạn"
+          maxlength="2000"
+          required
+        ></textarea>
+        <button type="submit" id="btn-send" class="btn primary">Gửi</button>
+      </form>
+    </main>
+  </div>
+
+  <dialog id="article-modal" aria-labelledby="modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <div id="modal-breadcrumb" class="modal-breadcrumb"></div>
+          <h3 id="modal-title">Toàn văn Điều luật</h3>
+        </div>
+        <button type="button" id="modal-close" class="btn-icon" aria-label="Đóng">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </dialog>
+
+  <script src="./web/app.js"></script>
+</body>
+</html>

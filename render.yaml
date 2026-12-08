@@ -1,0 +1,41 @@
+services:
+  - type: web
+    name: land-law-rag
+    runtime: python
+    plan: free
+    buildCommand: >-
+      pip install -r requirements.txt &&
+      pip install --no-deps . &&
+      python -m nltk.downloader -q -d "$NLTK_DATA" stopwords punkt_tab &&
+      docqa rebuild
+    startCommand: docqa serve --host 0.0.0.0 --port "$PORT"
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.9
+      - key: GOOGLE_API_KEY
+        sync: false
+      - key: DOCQA_API_KEY
+        generateValue: true
+      - key: EMBED_PROVIDER
+        value: google
+      - key: EMBED_MODEL
+        value: gemini-embedding-2
+      - key: LLM_MODEL
+        value: gemini-3.5-flash-lite
+      - key: VECTOR_STORE
+        value: qdrant
+      - key: RETRIEVAL_MODE
+        value: hybrid
+      - key: DATA_DIR
+        value: deploy/corpus
+      - key: STORAGE_DIR
+        value: .render-index
+      - key: AUTO_SYNC
+        value: "false"
+      - key: NLTK_DATA
+        value: /opt/render/project/src/.nltk_data
+      - key: OPENBLAS_NUM_THREADS
+        value: "1"
+      - key: OMP_NUM_THREADS
+        value: "1"

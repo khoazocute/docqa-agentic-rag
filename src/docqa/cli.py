@@ -1,5 +1,5 @@
 """Command line interface: ``docqa sync | rebuild | stats | docs | ask | eval | golden-eval |
-golden-rejudge | multiturn-eval | serve``."""
+golden-rejudge | multiturn-eval | serve | web``."""
 
 from __future__ import annotations
 
@@ -120,6 +120,11 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument("--port", type=int, default=8000)
     serve.add_argument("--reload", action="store_true")
 
+    web = sub.add_parser("web", help="Run the browser UI against a running DocQA API")
+    web.add_argument("--api-url", default=os.getenv("API_URL", "http://127.0.0.1:8000"))
+    web.add_argument("--host", default="127.0.0.1")
+    web.add_argument("--port", type=int, default=8501)
+
     args = parser.parse_args(argv)
     _configure_logging()
 
@@ -127,6 +132,14 @@ def main(argv: list[str] | None = None) -> int:
         import uvicorn
 
         uvicorn.run("docqa.api.app:app", host=args.host, port=args.port, reload=args.reload)
+        return 0
+
+    if args.command == "web":
+        import uvicorn
+
+        from docqa.api.web_server import create_web_app
+
+        uvicorn.run(create_web_app(args.api_url), host=args.host, port=args.port)
         return 0
 
     if args.command == "golden-rejudge":  # needs no index, so it can run beside a server

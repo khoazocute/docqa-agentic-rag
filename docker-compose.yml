@@ -52,10 +52,9 @@ services:
 
   ui:
     build: .
-    command: ["streamlit", "run", "ui/streamlit_app.py", "--server.address=0.0.0.0", "--server.port=8501"]
+    command: ["docqa", "web", "--host", "0.0.0.0", "--port", "8501"]
     environment:
       API_URL: http://api:8000
-      DOCQA_API_KEY: ${DOCQA_API_KEY:-}
     ports:
       - "8501:8501"
     depends_on:

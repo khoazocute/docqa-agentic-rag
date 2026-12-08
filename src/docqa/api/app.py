@@ -11,8 +11,10 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from docqa import __version__
+from docqa.api.web_server import mount_web_ui
 from docqa.conversation import ConversationService
 from docqa.engine import DocQAEngine, get_engine
+from docqa.legal import render_citations
 from docqa.schemas import (
     ConversationHistory,
     ConversationResult,
@@ -47,6 +49,8 @@ def create_app(
         version=__version__,
         description="Hỏi đáp Luật Đất đai: hybrid RAG (LlamaIndex) có trích dẫn điều, khoản.",
     )
+    mount_web_ui(app)
+
     state: dict[str, ConversationService] = {}
 
     def engine() -> DocQAEngine:
@@ -95,11 +99,15 @@ def create_app(
         )
 
     @app.post("/conversation", response_model=ConversationResult, tags=["qa"])
-    def conversation(body: ConversationRequest, conv: ConversationService = Depends(conversations)):
+    def conversation(
+        body: ConversationRequest,
+        legal_citations: bool = False,
+        conv: ConversationService = Depends(conversations),
+    ):
         """Multi-turn RAG: follow-ups ("còn khoản 2 thì sao?") are rewritten into standalone
         questions using the session's memory, then answered like /query. Omit session_id to
         start a conversation; reuse the returned one for the next turns."""
-        return run(
+        result = run(
             lambda: conv.ask(
                 body.question,
                 body.session_id,
@@ -108,6 +116,12 @@ def create_app(
                 top_k=body.top_k,
             )
         )
+        if legal_citations:
+            answer = render_citations(
+                result.answer, [source.model_dump() for source in result.sources]
+            )
+            return result.model_copy(update={"answer": answer})
+        return result
 
     @app.get("/conversation/{session_id}", response_model=ConversationHistory, tags=["qa"])
     def conversation_history(session_id: str, conv: ConversationService = Depends(conversations)):
