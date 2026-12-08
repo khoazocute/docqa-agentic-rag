@@ -3,7 +3,7 @@ FROM python:3.13-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    DATA_DIR=/app/data \
+    DATA_DIR=/app/data/luat_dat_dai \
     STORAGE_DIR=/app/storage \
     NLTK_DATA=/app/nltk_data
 
@@ -17,12 +17,8 @@ RUN python -m nltk.downloader -q -d /app/nltk_data stopwords punkt_tab
 
 COPY pyproject.toml README.md ./
 COPY src ./src
-COPY agents ./agents
 COPY ui ./ui
 RUN pip install --no-deps .
-
-COPY data/demo ./data/demo
-COPY eval/dataset.jsonl ./eval/dataset.jsonl
 
 RUN useradd --create-home appuser && mkdir -p /app/storage && chown -R appuser /app
 USER appuser

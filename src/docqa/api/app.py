@@ -1,4 +1,4 @@
-"""REST API (FastAPI) exposing direct RAG queries, agent chat and document management."""
+"""REST API (FastAPI): questions on the Land Law, conversations, articles and the index."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from docqa import __version__
 from docqa.conversation import ConversationService
 from docqa.engine import DocQAEngine, get_engine
 from docqa.schemas import (
-    ChatResponse,
     ConversationHistory,
     ConversationResult,
     DocumentInfo,
@@ -39,42 +38,26 @@ class ConversationRequest(QueryRequest):
     session_id: str | None = Field(default=None, max_length=64)
 
 
-class ChatRequest(BaseModel):
-    message: str = Field(min_length=1, max_length=4000)
-    session_id: str | None = Field(default=None, max_length=128)
-
-
 def create_app(
     engine_provider: Callable[[], DocQAEngine] = get_engine,
-    chat_provider: Callable[[], object] | None = None,
     conversation_provider: Callable[[], ConversationService] | None = None,
 ) -> FastAPI:
     app = FastAPI(
         title="DocQA API",
         version=__version__,
-        description="Hỏi đáp tài liệu tiếng Việt: Google ADK agent + LlamaIndex hybrid RAG.",
+        description="Hỏi đáp Luật Đất đai: hybrid RAG (LlamaIndex) có trích dẫn điều, khoản.",
     )
-    chat_state: dict[str, object] = {}
+    state: dict[str, ConversationService] = {}
 
     def engine() -> DocQAEngine:
         return engine_provider()
 
-    def chat_service():
-        if "service" not in chat_state:
-            if chat_provider is not None:
-                chat_state["service"] = chat_provider()
-            else:
-                from docqa.chat import ChatService
-
-                chat_state["service"] = ChatService()
-        return chat_state["service"]
-
     def conversations(eng: DocQAEngine = Depends(engine)) -> ConversationService:
-        if "conversations" not in chat_state:
-            chat_state["conversations"] = (
+        if "conversations" not in state:
+            state["conversations"] = (
                 conversation_provider() if conversation_provider else ConversationService(eng)
             )
-        return chat_state["conversations"]
+        return state["conversations"]
 
     def require_api_key(
         x_api_key: str | None = Header(default=None), eng: DocQAEngine = Depends(engine)
@@ -141,7 +124,7 @@ def create_app(
 
     @app.get("/legal/outline", tags=["legal"])
     def legal_outline(eng: DocQAEngine = Depends(engine)) -> list[dict]:
-        """Chapters and their articles (empty when no legal text is indexed)."""
+        """Chapters and their articles."""
         return run(eng.legal_outline)
 
     @app.get("/legal/articles/{number}", response_model=LegalArticle, tags=["legal"])
@@ -151,15 +134,6 @@ def create_app(
         if article is None:
             raise HTTPException(status_code=404, detail=f"Không có Điều {number}.")
         return article
-
-    @app.post("/chat", response_model=ChatResponse, tags=["qa"])
-    async def chat(body: ChatRequest):
-        """Multi-turn conversation with the ADK agent (keeps context per session_id)."""
-        try:
-            return await chat_service().chat(body.message, body.session_id)
-        except Exception as exc:
-            logger.exception("Chat failed")
-            raise HTTPException(status_code=500, detail="Lỗi hệ thống, xem log server.") from exc
 
     @app.get("/documents", response_model=list[DocumentInfo], tags=["documents"])
     def documents(eng: DocQAEngine = Depends(engine)):

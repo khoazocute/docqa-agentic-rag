@@ -8,7 +8,7 @@ def write_dataset(path):
         {
             "id": "pwd",
             "question": "Mật khẩu phải có ít nhất bao nhiêu ký tự?",
-            "source": "bao_mat.md",
+            "source": "bao_mat.txt",
             "evidence": ["12 ký tự"],
             "answer_keywords": ["12 ký tự"],
         },
@@ -49,40 +49,6 @@ def test_run_evaluation_end_to_end(engine, tmp_path):
     assert "## Retrieval" in next(markdown).read_text(encoding="utf-8")
 
 
-def test_agent_evaluation_reports_cost_and_compares_systems(
-    engine, settings, tmp_path, monkeypatch
-):
-    import docqa.agent as agent_module
-    from docqa.chat import ChatService
-    from tests.test_agent import ScriptedLlm, search_then_verify
-
-    monkeypatch.setattr(agent_module, "get_engine", lambda: engine)
-    dataset = write_dataset(tmp_path / "ds.jsonl")
-
-    def chat_factory():
-        model = ScriptedLlm(policy=search_then_verify, requests=[])
-        return ChatService(agent=agent_module.build_agent(settings, model=model), settings=settings)
-
-    report = run_evaluation(
-        engine,
-        dataset,
-        modes=["hybrid"],
-        k=3,
-        agent=True,
-        chat_factory=chat_factory,
-        kinds=["single"],
-        out_dir=tmp_path / "out",
-    )
-
-    agent = report["agent"]
-    assert report["answered_cases"] == 2  # the unanswerable case is filtered out by kinds
-    assert agent["llm_calls_mean"] == 3 and agent["searches_mean"] == 1
-    assert agent["verified_rate"] == 1.0 and agent["citation_rate"] == 1.0
-    assert set(agent["accuracy_by_kind"]) == {"single"}
-    markdown = next((tmp_path / "out").glob("eval-*.md")).read_text(encoding="utf-8")
-    assert "| Metric | one-shot RAG | agentic RAG |" in markdown
-
-
 def test_report_formats_rates_as_percent_and_counts_as_numbers():
     from docqa.evaluation import _fmt
 
@@ -97,7 +63,7 @@ def test_retrieval_metrics_are_broken_down_by_tag(engine, tmp_path):
         {
             "id": "pwd",
             "question": "Mật khẩu phải có ít nhất bao nhiêu ký tự?",
-            "source": "bao_mat.md",
+            "source": "bao_mat.txt",
             "evidence": ["12 ký tự"],
             "tags": ["text"],
         },

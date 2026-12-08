@@ -3,17 +3,15 @@
 Metrics
 - Retrieval (single-hop answerable questions): Hit@k and MRR@k. A retrieved chunk counts as
   relevant when it comes from the expected file and contains every ``evidence`` phrase.
-- Answers, for the one-shot RAG pipeline (``/query``) and optionally for the agentic RAG agent:
-  keyword accuracy (overall and per question kind), correct-rejection rate for unanswerable
-  questions, false-rejection rate, citation rate, latency, and for the agent the cost in LLM calls
-  and tool calls per question.
+- Answers (the ``/query`` pipeline): keyword accuracy (overall and per question kind),
+  correct-rejection rate for unanswerable questions, false-rejection rate, citation rate, latency
+  and LLM calls per question.
 - Optional LLM-as-judge faithfulness (LlamaIndex ``FaithfulnessEvaluator``) for the pipeline.
 - Similarity calibration: suggests a ``MIN_SIMILARITY`` threshold from score distributions.
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
 import re
 import statistics
@@ -25,9 +23,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from docqa.config import NOT_FOUND_MESSAGE
 from docqa.engine import DocQAEngine
-from docqa.prompts import REFUSAL_RE
 from docqa.retrieval import RetrievedChunk
 
 KINDS = ("single", "multi_hop")
@@ -180,8 +176,6 @@ def aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
     if any("llm_calls" in r for r in done):
         metrics["llm_calls_mean"] = round(statistics.mean(r["llm_calls"] for r in done), 2)
         metrics["llm_calls_p95"] = percentile([r["llm_calls"] for r in done], 0.95)
-        metrics["searches_mean"] = round(statistics.mean(r["searches"] for r in done), 2)
-        metrics["verified_rate"] = _rate(answered, lambda r: r["verified"])
     if any("faithful" in r for r in done):
         metrics["faithfulness"] = _rate(
             [r for r in done if "faithful" in r], lambda r: r["faithful"]
@@ -192,7 +186,7 @@ def aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
 def evaluate_answers(
     engine: DocQAEngine, cases: list[EvalCase], judge: bool = False, delay: float = 0.0
 ) -> dict[str, Any]:
-    """One-shot pipeline: retrieve once, generate once (the `/query` endpoint)."""
+    """Retrieve once, generate once (the `/query` endpoint)."""
     faithfulness_evaluator = None
     if judge:
         from llama_index.core.evaluation import FaithfulnessEvaluator
@@ -218,8 +212,6 @@ def evaluate_answers(
             "correct": _score(case, result.answer, result.status == "not_found"),
             "latency_ms": result.latency_ms.get("total"),
             "llm_calls": 1 if "generation" in result.latency_ms else 0,
-            "searches": 1,
-            "verified": False,
         }
         if faithfulness_evaluator and result.status == "ok":
             contexts = [c.text for c in engine.retrieve(case.question).chunks]
@@ -229,53 +221,6 @@ def evaluate_answers(
             row["faithful"] = bool(verdict.passing)
         row["answer"] = result.answer
         rows.append(row)
-    return {**aggregate(rows), "rows": rows}
-
-
-def evaluate_agent(
-    cases: list[EvalCase], chat_factory: Callable[[], Any], delay: float = 0.0
-) -> dict[str, Any]:
-    """Agentic RAG through the real ADK runtime; every question starts a fresh session."""
-    service = chat_factory()
-    not_found = normalize(NOT_FOUND_MESSAGE)
-
-    async def run() -> list[dict[str, Any]]:
-        rows = []
-        for index, case in enumerate(cases):
-            if delay and index:
-                await asyncio.sleep(delay)
-            start = time.perf_counter()
-            try:
-                reply = await service.chat(case.question, user_id="eval")
-            except Exception as exc:
-                rows.append(_error_row(case, exc))
-                continue
-            text = normalize(reply.answer)
-            refused = not_found in text or bool(REFUSAL_RE.search(text))
-            # A partial answer may say "tài liệu không đề cập phần X" and still be correct.
-            answered_ok = case.answerable and _score(case, reply.answer, False)
-            rejected = refused and not answered_ok
-            rows.append(
-                {
-                    "id": case.id,
-                    "kind": case.kind,
-                    "answerable": case.answerable,
-                    "status": "not_found" if rejected else "ok",
-                    "cited": bool(reply.sources),
-                    "correct": _score(case, reply.answer, rejected),
-                    "latency_ms": round((time.perf_counter() - start) * 1000, 1),
-                    "llm_calls": reply.llm_calls,
-                    "searches": sum(s.tool == "search_passages" for s in reply.steps),
-                    "verified": any(s.tool == "check_answer" for s in reply.steps),
-                    "steps": [
-                        f"{s.tool}({json.dumps(s.args, ensure_ascii=False)})" for s in reply.steps
-                    ],
-                    "answer": reply.answer,
-                }
-            )
-        return rows
-
-    rows = asyncio.run(run())
     return {**aggregate(rows), "rows": rows}
 
 
@@ -322,8 +267,6 @@ def run_evaluation(
     k: int,
     retrieval_only: bool = False,
     judge: bool = False,
-    agent: bool = False,
-    chat_factory: Callable[[], Any] | None = None,
     kinds: list[str] | None = None,
     limit: int | None = None,
     delay: float = 0.0,
@@ -341,7 +284,6 @@ def run_evaluation(
         "config": {
             "embed_model": f"{engine.settings.embed_provider}/{engine.settings.embed_model}",
             "llm_model": f"{engine.settings.llm_provider}/{engine.settings.llm_model}",
-            "agent_model": engine.settings.agent_model,
             "chunk_size": engine.settings.chunk_size,
             "chunk_overlap": engine.settings.chunk_overlap,
             "retrieval_mode": engine.settings.retrieval_mode,
@@ -354,14 +296,6 @@ def run_evaluation(
     }
     if not retrieval_only:
         report["answers"] = evaluate_answers(engine, answer_cases, judge=judge, delay=delay)
-    if agent:
-        if chat_factory is None:
-            from docqa.chat import ChatService
-
-            def chat_factory() -> ChatService:
-                return ChatService(settings=engine.settings)
-
-        report["agent"] = evaluate_agent(answer_cases, chat_factory, delay=delay)
 
     if out_dir is not None:
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -394,8 +328,6 @@ COMPARE_METRICS = (
     "faithfulness",
     "llm_calls_mean",
     "llm_calls_p95",
-    "searches_mean",
-    "verified_rate",
     "latency_ms_p50",
     "latency_ms_p95",
     "errors",
@@ -440,11 +372,7 @@ def to_markdown(report: dict[str, Any]) -> str:
         "```",
     ]
 
-    systems = {
-        name: report[key]
-        for name, key in (("one-shot RAG", "answers"), ("agentic RAG", "agent"))
-        if key in report
-    }
+    systems = {name: report[key] for name, key in (("RAG", "answers"),) if key in report}
     if systems:
         names = list(systems)
         lines += [
@@ -494,10 +422,10 @@ def summary(report: dict[str, Any]) -> dict[str, Any]:
         },
         "calibration": report["calibration"].get("suggested_min_similarity"),
     }
-    for key in ("answers", "agent"):
+    for key in ("answers",):
         if key in report:
             out[key] = {k: v for k, v in report[key].items() if k != "rows"}
     return out
 
 
-__all__ = ["EvalCase", "evaluate_agent", "load_cases", "run_evaluation", "summary", "to_markdown"]
+__all__ = ["EvalCase", "load_cases", "run_evaluation", "summary", "to_markdown"]

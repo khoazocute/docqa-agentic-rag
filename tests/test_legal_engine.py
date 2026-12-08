@@ -43,7 +43,6 @@ def legal_engine(tmp_path, settings) -> DocQAEngine:
     s = settings.with_overrides(
         data_dir=data,
         storage_dir=tmp_path / "law_storage",
-        chunk_strategy="structure",
         chunk_size=160,
         top_k=4,
         candidate_top_k=6,
@@ -115,11 +114,6 @@ def test_legal_api(legal_engine):
     assert client.post("/query", json={"question": "x", "top_k": 0}).status_code == 422
 
 
-def test_non_legal_corpus_is_unaffected(engine):
-    assert engine.legal_articles() == {} and engine.legal_outline() == []
-    assert not any(c.exact for c in engine.retrieve("Điều 3 quy định gì?").chunks)
-
-
 def test_sources_are_grouped_by_article(legal_engine):
     legal_engine.llm.forced_answer = "Theo đoạn trích [1:2.a]."
     result = legal_engine.query(
@@ -170,6 +164,60 @@ def test_legal_answers_use_the_two_part_style(legal_engine):
     assert leaks_instructions(LEGAL_STYLE, instruction_texts())
 
 
-def test_non_legal_answers_stay_short(engine, fake_llm):
-    engine.query("Mật khẩu phải có ít nhất bao nhiêu ký tự?")
-    assert "ngắn gọn" in fake_llm.prompts[-1] and "Căn cứ pháp lý" not in fake_llm.prompts[-1]
+# --------------------------------------------------------------- whole articles (EXPAND_ARTICLES)
+def _chunk_of(engine, article: int, containing: str):
+    from docqa.retrieval import RetrievedChunk
+
+    engine.ensure_ready()
+    node = next(
+        n
+        for n in engine._nodes
+        if f"Điều {article}." in (n.metadata.get("section") or "") and containing in n.get_content()
+    )
+    return RetrievedChunk(node=node, score=0.5)
+
+
+def test_a_matched_part_brings_the_rest_of_a_short_article(legal_engine):
+    chunk = _chunk_of(legal_engine, 3, "hủy đăng ký khi không sử dụng")
+    [merged] = legal_engine._group_by_article([chunk], top_k=1)
+
+    assert "hủy đăng ký khi không sử dụng" in merged.text
+    assert "trước ít nhất 24 giờ" in merged.text  # clause 1 did not match, but is in the article
+    assert "Phòng đang bảo trì" in merged.text  # nor did point b
+
+
+def test_expansion_can_be_switched_off(legal_engine):
+    legal_engine.settings = legal_engine.settings.with_overrides(expand_articles=False)
+    chunk = _chunk_of(legal_engine, 3, "hủy đăng ký khi không sử dụng")
+    [merged] = legal_engine._group_by_article([chunk], top_k=1)
+
+    assert "trước ít nhất 24 giờ" not in merged.text
+
+
+def test_a_long_article_keeps_only_its_matched_parts(legal_engine, monkeypatch):
+    import docqa.engine as engine_module
+
+    monkeypatch.setattr(engine_module, "EXPANDED_ARTICLE_CHARS", 200)
+    chunk = _chunk_of(legal_engine, 3, "hủy đăng ký khi không sử dụng")
+    [merged] = legal_engine._group_by_article([chunk], top_k=1)
+
+    assert "trước ít nhất 24 giờ" not in merged.text
+
+
+def test_a_question_naming_an_article_gets_all_of_it(legal_engine):
+    result = legal_engine.retrieve("Điều 3 quy định gì?", top_k=12)
+    [merged] = [
+        c
+        for c in legal_engine._group_by_article(result.chunks, top_k=4)
+        if "Điều 3." in (c.section or "") or "Điều 3" in (c.section or "")
+    ][:1]
+
+    assert "trước ít nhất 24 giờ" in merged.text and "Phòng đang bảo trì" in merged.text
+
+
+def test_a_question_naming_a_clause_stays_on_that_clause(legal_engine):
+    result = legal_engine.retrieve("Khoản 3 Điều 3 quy định gì?", top_k=12)
+    merged = legal_engine._group_by_article(result.chunks, top_k=4)[0]
+
+    assert "hủy đăng ký khi không sử dụng" in merged.text
+    assert "trước ít nhất 24 giờ" not in merged.text

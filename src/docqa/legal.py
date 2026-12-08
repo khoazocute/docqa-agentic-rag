@@ -131,6 +131,16 @@ _ONE_CITATION_RE = re.compile(
 )
 
 
+def cited_units(answer: str, source_id: int) -> list[tuple[str | None, str | None]]:
+    """Return the distinct clauses and points cited within a numbered source."""
+    units = dict.fromkeys(
+        (clause, clause_point or point)
+        for number, clause, clause_point, point in _ONE_CITATION_RE.findall(answer)
+        if int(number) == source_id and (clause or point)
+    )
+    return [(clause or None, point or None) for clause, point in units]
+
+
 def render_citations(answer: str, sources: list[dict], template: str = "[{}]") -> str:
     """Replace "[2]", "[2:a]", "[2:3]", "[2:1.a]" with legal citations ("Điều 70, Khoản 1, Điểm a").
 

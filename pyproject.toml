@@ -5,19 +5,17 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "docqa"
 version = "1.0.0"
-description = "Vietnamese document QA chatbot: Google ADK agent + LlamaIndex hybrid RAG with citations."
+description = "Land Law QA for Vietnamese: LlamaIndex hybrid RAG citing articles and clauses."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = [
-    "google-adk>=2.4,<3",
     "llama-index-core>=0.14.23,<0.15",
     "llama-index-llms-google-genai>=0.9.6",
     "llama-index-embeddings-google-genai>=0.5.1",
-    "llama-index-readers-file>=0.6.0",
+    "llama-index-embeddings-ollama>=0.9",
     "llama-index-retrievers-bm25>=0.9.0",
     "pypdf>=6.0",
-    "docx2txt>=0.9",
     "python-docx>=1.1",
     "python-dotenv>=1.0",
     "pydantic>=2.7",
@@ -28,10 +26,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-ollama = [
-    "llama-index-llms-ollama>=0.10",
-    "llama-index-embeddings-ollama>=0.9",
-]
+ollama = ["llama-index-llms-ollama>=0.10"]
 qdrant = [
     "qdrant-client>=1.12",
     "llama-index-vector-stores-qdrant>=0.11",

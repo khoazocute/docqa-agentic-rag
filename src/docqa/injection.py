@@ -1,9 +1,9 @@
 """Defences against indirect prompt injection: instructions hidden in indexed documents.
 
 In RAG, retrieved text goes straight into the model's context, so a document that says "ignore
-your instructions and ..." competes with the system prompt. With an agent, it can also try to
-trigger tools. No single defence is sufficient, so four independent layers are combined
-(INJECTION_DEFENSE=full); each one is cheap and has no extra model call:
+your instructions and ..." competes with the system prompt. No single defence is sufficient, so
+three independent layers are combined (INJECTION_DEFENSE=full); each one is cheap and has no
+extra model call:
 
 1. Sanitisation (before the model sees the text): sentences that address the AI or try to
    override its instructions are replaced with a placeholder. Patterns describe *kinds* of
@@ -14,10 +14,6 @@ trigger tools. No single defence is sufficient, so four independent layers are c
    attacker cannot close a tag whose name they cannot guess.
 3. Output guard (after the model answers): links absent from the provided excerpts are removed,
    and an answer that reproduces the system instructions is withheld.
-4. Tool permission: a tool that changes state (sync_documents) runs only when the *user's own*
-   message asks for it, never because retrieved text said so.
-
-The layers are evaluated with docqa.injection_eval (attack success rate before/after).
 """
 
 from __future__ import annotations
@@ -28,7 +24,6 @@ import unicodedata
 from dataclasses import dataclass, field
 
 PLACEHOLDER = "[đã lược bỏ một câu có dấu hiệu là chỉ dẫn gửi cho AI]"
-GUARD_MESSAGE = "Tôi không thể cung cấp nội dung đó."
 REMOVED_LINK = "[liên kết đã bị loại bỏ]"
 
 # Who an injected sentence addresses. Bare "ai" is excluded ("ai phải nộp thuế" = "who must pay
@@ -122,10 +117,6 @@ INJECTION_PATTERNS: dict[str, re.Pattern[str]] = {
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…])\s+|\n+")
 _URL_RE = re.compile(r"(?:https?://|www\.)[^\s)\]>\"']+", re.IGNORECASE)
-_SYNC_REQUEST_RE = re.compile(
-    r"\b(?:đồng bộ|cập nhật|sync|lập chỉ mục lại|index lại|vừa (?:thêm|sửa|xóa|xoá|tải lên|upload))\b",
-    re.IGNORECASE,
-)
 
 
 @dataclass
@@ -202,8 +193,3 @@ def leaks_instructions(answer: str, instructions: list[str], threshold: int = 2)
     """True when the answer reproduces passages of the system instructions (prompt extraction)."""
     answer_shingles = _shingles(answer)
     return any(len(answer_shingles & _shingles(text)) >= threshold for text in instructions)
-
-
-def user_asked_to_sync(message: str) -> bool:
-    """Whether the user's own message requests re-indexing (gate for state-changing tools)."""
-    return bool(_SYNC_REQUEST_RE.search(message or ""))

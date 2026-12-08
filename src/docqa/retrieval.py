@@ -64,6 +64,8 @@ class RetrievedChunk:
     vector_score: float | None = None
     bm25_score: float | None = None
     exact: bool = False  # found by the reference named in the question ("Điều 63 khoản 2")
+    # The question named a whole article ("Điều 65"), not one of its clauses or points.
+    whole_article: bool = False
     point: str | None = None  # the point (điểm) the question asked for, if any
     # When several chunks of one article are merged into one source: the chunks, best first.
     parts: list[RetrievedChunk] = field(default_factory=list)
@@ -144,12 +146,7 @@ def build_bm25(nodes: list[BaseNode], top_k: int) -> BaseRetriever | None:
 
 
 class HybridRetriever(BaseRetriever):
-    """LlamaIndex-compatible retriever that can run in vector, bm25 or hybrid mode.
-
-    ``search(source=...)`` restricts both retrievers to one document: the vector side through a
-    metadata filter pushed down to the vector store, the BM25 side through a per-document BM25
-    index built lazily and cached.
-    """
+    """LlamaIndex-compatible retriever that can run in vector, bm25 or hybrid mode."""
 
     def __init__(
         self,
@@ -160,15 +157,11 @@ class HybridRetriever(BaseRetriever):
         top_k: int = 4,
         rrf_k: int = 60,
         embed_query: Callable[[str], list[float]] | None = None,
-        vector_for_source: Callable[[str], BaseRetriever | None] | None = None,
-        bm25_for_source: Callable[[str], BaseRetriever | None] | None = None,
     ) -> None:
         super().__init__()
         self._vector = vector_retriever
         self._bm25 = bm25_retriever
         self._embed_query = embed_query
-        self._vector_for_source = vector_for_source
-        self._bm25_for_source = bm25_for_source
         self.mode = mode
         self.top_k = top_k
         self.rrf_k = rrf_k
@@ -182,20 +175,6 @@ class HybridRetriever(BaseRetriever):
     ) -> HybridRetriever:
         nodes = list(index.docstore.docs.values())
         k = settings.candidate_top_k
-        bm25_cache: dict[str, BaseRetriever | None] = {}
-
-        def vector_for_source(source: str) -> BaseRetriever:
-            from llama_index.core.vector_stores.types import MetadataFilter, MetadataFilters
-
-            filters = MetadataFilters(filters=[MetadataFilter(key="source", value=source)])
-            return index.as_retriever(similarity_top_k=k, filters=filters)
-
-        def bm25_for_source(source: str) -> BaseRetriever | None:
-            if source not in bm25_cache:
-                subset = [n for n in nodes if (n.metadata or {}).get("source") == source]
-                bm25_cache[source] = build_bm25(subset, k)
-            return bm25_cache[source]
-
         return cls(
             index.as_retriever(similarity_top_k=k) if nodes else None,
             build_bm25(nodes, k),
@@ -203,8 +182,6 @@ class HybridRetriever(BaseRetriever):
             top_k=settings.top_k,
             rrf_k=settings.rrf_k,
             embed_query=embed_query,
-            vector_for_source=vector_for_source if nodes else None,
-            bm25_for_source=bm25_for_source if nodes else None,
         )
 
     def search(
@@ -213,16 +190,11 @@ class HybridRetriever(BaseRetriever):
         *,
         mode: str | None = None,
         top_k: int | None = None,
-        source: str | None = None,
     ) -> RetrievalResult:
         mode = mode or self.mode
         top_k = top_k or self.top_k
         bundle = QueryBundle(query_str=query)
-
         vector, bm25 = self._vector, self._bm25
-        if source:
-            vector = self._vector_for_source(source) if self._vector_for_source else None
-            bm25 = self._bm25_for_source(source) if self._bm25_for_source else None
 
         vector_hits: list[NodeWithScore] = []
         bm25_hits: list[NodeWithScore] = []

@@ -121,7 +121,6 @@ def service(tmp_path, settings):
     s = settings.with_overrides(
         data_dir=data,
         storage_dir=tmp_path / "law_storage",
-        chunk_strategy="structure",
         chunk_size=160,
         top_k=4,
         candidate_top_k=6,

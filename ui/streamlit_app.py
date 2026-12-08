@@ -1,10 +1,9 @@
-"""Streamlit chat UI for DocQA. Talks to the REST API (run `docqa serve` first).
+"""Streamlit chat UI for Land Law questions. Talks to the REST API (run `docqa serve` first).
 
 streamlit run ui/streamlit_app.py
 
-When the index holds a legal text (articles "Điều N"), the UI adds legal features: citations
-rendered as "Điều 63, Khoản 2, Điểm a", source cards per article with a full-text dialog,
-chapter / article filters and suggested questions.
+Citations are rendered as "Điều 63, Khoản 2, Điểm a", with source cards per article, a
+full-text dialog, chapter / article filters, suggested questions and conversation memory.
 """
 
 from __future__ import annotations
@@ -24,7 +23,6 @@ API_KEY = os.getenv("DOCQA_API_KEY", "")
 SUGGESTIONS_FILE = Path(os.getenv("SUGGESTIONS_FILE", Path(__file__).with_name("suggestions.txt")))
 TIMEOUT = httpx.Timeout(180.0, connect=5.0)
 TOP_K_CHOICES = [4, 6, 8, 10]
-DIRECT, AGENT = "RAG trực tiếp", "Agent (ADK)"
 DISCLAIMER = (
     "Thông tin chỉ mang tính tham khảo, trích từ văn bản đã lập chỉ mục; "
     "không thay thế tư vấn pháp lý."
@@ -71,30 +69,6 @@ def _escape(text: str) -> str:
 
 
 # ---------------------------------------------------------------------- rendering
-TOOL_LABELS = {
-    "search_passages": "🔎 Tìm",
-    "read_context": "📖 Đọc thêm ngữ cảnh",
-    "check_answer": "✅ Kiểm tra câu trả lời",
-    "list_documents": "📚 Liệt kê tài liệu",
-    "sync_documents": "🔄 Đồng bộ",
-}
-
-
-def render_steps(steps: list[dict], llm_calls: int = 0) -> None:
-    """Show how the agent reached its answer: searches, re-searches, context reads, checks."""
-    if not steps:
-        return
-    with st.expander(f"Các bước agent đã thực hiện ({len(steps)} bước · {llm_calls} lần gọi LLM)"):
-        for number, step in enumerate(steps, start=1):
-            label = TOOL_LABELS.get(step["tool"], step["tool"])
-            args = step.get("args") or {}
-            detail = args.get("query") or args.get("passage_id") or ""
-            if args.get("document"):
-                detail += f"  (chỉ trong `{args['document']}`)"
-            st.markdown(f"{number}. **{label}** {detail}")
-            st.caption(f"↳ {step.get('result', '')}")
-
-
 REWRITE_LABELS = {"rule": "theo ngữ cảnh hội thoại", "llm": "LLM viết lại theo hội thoại"}
 
 
@@ -147,7 +121,7 @@ def _relevance(source: dict, sources: list[dict]) -> tuple[str, str]:
 
 def render_source_card(source: dict, sources: list[dict], key: str) -> None:
     with st.container(border=True):
-        if source.get("article") is None:  # not a legal text
+        if source.get("article") is None:  # outside any article (preamble, signatures)
             page = f" – trang {source['page']}" if source.get("page") else ""
             st.markdown(f"**[{source['id']}] {source['file']}{page}**")
             if source.get("section"):
@@ -172,11 +146,9 @@ def render_source_card(source: dict, sources: list[dict], key: str) -> None:
 def render_sources(sources: list[dict], message_index: int) -> None:
     if not sources:
         return
-    legal = any(s.get("article") is not None for s in sources)
     # Cited and directly looked-up sources first; the others are still shown (as context used).
     ordered = sorted(sources, key=lambda s: not (s.get("cited") or s.get("exact")))
-    title = f"Nguồn căn cứ pháp lý ({len(sources)} điều)" if legal else f"Nguồn ({len(sources)})"
-    with st.expander(title, expanded=True):
+    with st.expander(f"Nguồn căn cứ pháp lý ({len(sources)} điều)", expanded=True):
         columns = st.columns(3)
         for i, source in enumerate(ordered):
             with columns[i % 3]:
@@ -197,12 +169,10 @@ def render_sync_report(report: dict) -> None:
 
 # ---------------------------------------------------------------- session state
 st.session_state.setdefault("messages", [])
-st.session_state.setdefault("session_id", None)  # agent (ADK) session
-st.session_state.setdefault("rag_session_id", None)  # conversation memory of direct RAG
+st.session_state.setdefault("rag_session_id", None)  # server-side conversation memory
 st.session_state.setdefault("pending", None)
 st.session_state.setdefault("top_k", 6)
 outline = legal_outline()
-is_legal = bool(outline)
 
 
 def reset_filters() -> None:
@@ -216,7 +186,6 @@ def new_conversation() -> None:
         with contextlib.suppress(Exception):  # forget the server-side memory too
             api("DELETE", f"/conversation/{st.session_state.rag_session_id}")
     st.session_state.messages = []
-    st.session_state.session_id = None
     st.session_state.rag_session_id = None
 
 
@@ -226,29 +195,20 @@ def ask(question: str) -> None:
 
 # --------------------------------------------------------------------- sidebar
 with st.sidebar:
-    st.header("⚖️ Hỏi đáp pháp luật" if is_legal else "📄 DocQA")
+    st.header("⚖️ Hỏi đáp Luật Đất đai")
     try:
         stats = api("GET", "/stats")
         st.caption(
             f"{stats['documents']} văn bản · {stats['chunks']} đoạn · "
+            f"{sum(len(c['articles']) for c in outline)} điều · "
             f"truy xuất {stats['retrieval_mode']}"
-            + (f" · {sum(len(c['articles']) for c in outline)} điều" if is_legal else "")
         )
     except Exception as exc:  # API down or misconfigured
         st.error(f"Không kết nối được API ({API_URL}): {exc}")
 
-    mode = st.radio(
-        "Chế độ",
-        [DIRECT, AGENT],
-        horizontal=True,
-        help="RAG trực tiếp: nhớ điều/khoản đang hỏi để hiểu câu hỏi nối tiếp ('còn khoản 2 "
-        "thì sao?'), dùng được bộ lọc; một lần gọi LLM mỗi câu. Agent: tự lập kế hoạch, tìm lại "
-        "khi thiếu bằng chứng và tự kiểm tra câu trả lời; nhiều lần gọi LLM hơn.",
-    )
-
     chapter_number = article_number = None
     top_k = None
-    if is_legal:
+    if outline:
         st.subheader("Bộ lọc")
         chapter_labels = {"Tất cả": None}
         for entry in outline:
@@ -268,21 +228,19 @@ with st.sidebar:
             match = re.match(r"Chương\s+([IVXLC]+)", chosen["chapter"])
             chapter_number = roman_to_int(match.group(1)) if match else None
         top_k = st.select_slider("Số đoạn trích", TOP_K_CHOICES, key="top_k")
-        if mode == AGENT and (chapter_number or article_number):
-            st.caption("Bộ lọc chỉ áp dụng ở chế độ RAG trực tiếp.")
 
     col1, col2 = st.columns(2)
-    col1.button("Đặt lại bộ lọc", on_click=reset_filters, width="stretch", disabled=not is_legal)
+    col1.button("Đặt lại bộ lọc", on_click=reset_filters, width="stretch", disabled=not outline)
     col2.button("Hội thoại mới", on_click=new_conversation, width="stretch")
 
-    questions = suggestions() if is_legal else []
+    questions = suggestions()
     if questions:
         st.subheader("Câu hỏi gợi ý")
         for i, question in enumerate(questions):
             st.button(question, key=f"suggest-{i}", on_click=ask, args=(question,), width="stretch")
 
     with st.expander("Quản lý tài liệu"):
-        uploaded = st.file_uploader("Thêm tài liệu", type=["pdf", "docx", "txt", "md"])
+        uploaded = st.file_uploader("Thêm văn bản luật", type=["docx", "pdf", "txt"])
         if uploaded and st.button("⬆️ Tải lên & lập chỉ mục", width="stretch"):
             with st.spinner("Đang xử lý tài liệu..."):
                 try:
@@ -303,12 +261,8 @@ with st.sidebar:
 
 
 # ------------------------------------------------------------------------ chat
-st.title("Hỏi đáp văn bản pháp luật" if is_legal else "Hỏi đáp tài liệu nội bộ")
-st.caption(
-    DISCLAIMER
-    if is_legal
-    else "Câu trả lời chỉ dựa trên tài liệu đã lập chỉ mục, kèm trích dẫn nguồn [n]."
-)
+st.title("Hỏi đáp Luật Đất đai")
+st.caption(DISCLAIMER)
 
 for index, message in enumerate(st.session_state.messages):
     with st.chat_message(message["role"]):
@@ -317,7 +271,6 @@ for index, message in enumerate(st.session_state.messages):
             continue
         render_memory(message.get("memory") or {})
         render_answer(message["content"], message.get("sources", []))
-        render_steps(message.get("steps", []), message.get("llm_calls", 0))
         render_sources(message.get("sources", []), index)
 
 typed = st.chat_input("Hỏi về một điều, khoản hoặc tình huống cụ thể...")
@@ -331,42 +284,24 @@ if question:
 
     with st.chat_message("assistant"), st.spinner("Đang tra cứu văn bản..."):
         try:
-            if mode == AGENT:
-                data = api(
-                    "POST",
-                    "/chat",
-                    json={"message": question, "session_id": st.session_state.session_id},
-                )
-                st.session_state.session_id = data["session_id"]
-            else:
-                body = {
-                    "question": question,
-                    "top_k": top_k,
-                    "session_id": st.session_state.rag_session_id,
-                }
-                if chapter_number:
-                    body["chapter"] = chapter_number
-                if article_number:
-                    body["article"] = article_number
-                data = api("POST", "/conversation", json=body)
-                st.session_state.rag_session_id = data["session_id"]
+            body = {
+                "question": question,
+                "top_k": top_k,
+                "session_id": st.session_state.rag_session_id,
+            }
+            if chapter_number:
+                body["chapter"] = chapter_number
+            if article_number:
+                body["article"] = article_number
+            data = api("POST", "/conversation", json=body)
+            st.session_state.rag_session_id = data["session_id"]
             answer, sources = data["answer"], data.get("sources", [])
-            steps, llm_calls = data.get("steps", []), data.get("llm_calls", 0)
             memory = {k: data.get(k) for k in ("standalone_question", "rewrite", "focus")}
         except Exception as exc:
-            answer, sources, steps, llm_calls = f"⚠️ Lỗi: {exc}", [], [], 0
-            memory = {}
+            answer, sources, memory = f"⚠️ Lỗi: {exc}", [], {}
         render_memory(memory)
         render_answer(answer, sources)
-        render_steps(steps, llm_calls)
         render_sources(sources, len(st.session_state.messages))
     st.session_state.messages.append(
-        {
-            "role": "assistant",
-            "content": answer,
-            "sources": sources,
-            "steps": steps,
-            "llm_calls": llm_calls,
-            "memory": memory,
-        }
+        {"role": "assistant", "content": answer, "sources": sources, "memory": memory}
     )

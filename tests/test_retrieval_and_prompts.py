@@ -3,12 +3,10 @@ from llama_index.core.schema import NodeWithScore, TextNode
 
 from docqa.config import NOT_FOUND_MESSAGE
 from docqa.prompts import (
+    LEGAL_STYLE,
     build_qa_prompt,
-    cited_passage_ids,
     extract_citations,
     is_not_found_answer,
-    parse_verdict,
-    uncited_sentences,
 )
 from docqa.retrieval import (
     HybridRetriever,
@@ -76,12 +74,13 @@ def test_single_modes_use_raw_scores():
 
 def test_prompt_numbers_context_and_includes_rules():
     node = TextNode(
-        text="Mật khẩu tối thiểu 12 ký tự.", metadata={"source": "bao_mat.md", "page_label": "2"}
+        text="Mật khẩu tối thiểu 12 ký tự.", metadata={"source": "bao_mat.txt", "page_label": "2"}
     )
     prompt = build_qa_prompt("Mật khẩu dài bao nhiêu?", [RetrievedChunk(node=node, score=1.0)])
 
-    assert "[1] (nguồn: bao_mat.md, trang 2)" in prompt
+    assert "[1] (nguồn: bao_mat.txt, trang 2)" in prompt
     assert NOT_FOUND_MESSAGE in prompt
+    assert LEGAL_STYLE in prompt  # every answer uses the legal answer style
     assert prompt.rstrip().endswith("Trả lời:")
 
 
@@ -114,31 +113,3 @@ def test_hybrid_search_keeps_dense_leader():
         top_k=2,
     )
     assert "definition" in [c.node.node_id for c in retriever.search("RAG là gì").chunks]
-
-
-def test_passage_citation_helpers():
-    answer = "Nghỉ 12 ngày [#82CBF963]. Cộng thêm 1 ngày mỗi 5 năm [#f02fcf1d][#82cbf963]."
-    assert cited_passage_ids(answer) == ["82cbf963", "f02fcf1d"]
-
-    draft = "\n".join(
-        [
-            "Nhân viên được nghỉ phép năm mười hai ngày có lương.",
-            "Nguồn: so_tay.md",
-            "Có [#82cbf963].",
-        ]
-    )
-    assert uncited_sentences(draft) == ["Nhân viên được nghỉ phép năm mười hai ngày có lương."]
-
-
-def test_parse_verdict_tolerates_fences_and_rejects_garbage():
-    fenced = "\n".join(
-        ["```json", '{"supported": false, "unsupported_claims": ["16 ký tự"]}', "```"]
-    )
-    assert parse_verdict(fenced) == {"supported": False, "unsupported_claims": ["16 ký tự"]}
-    assert parse_verdict("không phải JSON") is None
-    assert parse_verdict('{"other": 1}') is None
-
-
-def test_grouped_citations_are_recognised_by_helpers():
-    answer = "Ý một [#82cbf963, #f02fcf1d]. Ý hai [#97661d2f]."
-    assert cited_passage_ids(answer) == ["82cbf963", "f02fcf1d", "97661d2f"]

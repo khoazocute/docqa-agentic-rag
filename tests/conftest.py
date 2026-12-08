@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import re
 from pathlib import Path
@@ -96,8 +95,6 @@ class FakeLLM(CustomLLM):
         if "Câu hỏi độc lập:" in prompt:
             last = prompt.rsplit("Câu hỏi cuối:", 1)[1].splitlines()[0].strip()
             return CompletionResponse(text=self.condensed or last)
-        if "KIỂM TRA câu trả lời" in prompt:
-            return CompletionResponse(text=self._verify(prompt))
         if self.forced_answer is not None:
             return CompletionResponse(text=self.forced_answer)
 
@@ -118,21 +115,6 @@ class FakeLLM(CustomLLM):
         best_line = max(lines, key=lambda line: len(q_tokens & set(tokens(line))))
         return CompletionResponse(text=f"{best_line.strip()} [{best.group(1)}]")
 
-    @staticmethod
-    def _verify(prompt: str) -> str:
-        """Judge stand-in: a claim is unsupported if it states a number absent from the context."""
-        context = prompt.split("Đoạn trích:", 1)[1].split("Câu trả lời nháp:", 1)[0]
-        # Only passage text counts as evidence: random passage ids ("[#a16f3c2e]") and source
-        # lines must not, or "16" would be "found" in about 3% of runs (a flaky test).
-        context = re.sub(r"\[#[0-9a-fA-F]+\]\s*\(nguồn:[^)]*\)", "", context)
-        answer = prompt.split("Câu trả lời nháp:", 1)[1].split("Chỉ trả về JSON", 1)[0]
-        answer = re.sub(r"\[#[0-9a-fA-F]+\]", "", answer)
-        missing = [n for n in re.findall(r"\d+(?:[.,]\d+)*", answer) if n not in context]
-        claims = [f"Số liệu {n} không có trong tài liệu" for n in missing]
-        return json.dumps(
-            {"supported": not claims, "unsupported_claims": claims}, ensure_ascii=False
-        )
-
     @llm_completion_callback()
     def stream_complete(
         self, prompt: str, formatted: bool = False, **kwargs: Any
@@ -140,18 +122,23 @@ class FakeLLM(CustomLLM):
         yield self.complete(prompt)
 
 
+# Two small texts in the layout of a statute ("Điều N." articles), so they are indexed.
 DEMO_DOCS = {
     "quy_dinh.txt": (
-        "Thời gian thực tập\n"
-        "Sinh viên thực tập từ thứ Hai đến thứ Sáu, bắt đầu lúc 8:30 và kết thúc lúc 17:30.\n\n"
-        "Báo cáo công việc\n"
-        "Mỗi sinh viên cập nhật tiến độ công việc hằng ngày vào cuối buổi."
+        "Điều 1. Thời gian thực tập\n"
+        "Sinh viên thực tập từ thứ Hai đến thứ Sáu, bắt đầu lúc 8:30 và kết thúc lúc 17:30.\n"
+        "Điều 2. Báo cáo công việc\n"
+        "Mỗi sinh viên cập nhật tiến độ công việc hằng ngày vào cuối buổi.\n"
+        "Điều 3. Đánh giá thực tập\n"
+        "Kết quả thực tập được đánh giá theo thái độ, kỹ năng và sản phẩm cuối kỳ."
     ),
-    "bao_mat.md": (
-        "# Chính sách mật khẩu\n\n"
-        "Mật khẩu phải có ít nhất 12 ký tự và được đổi định kỳ 90 ngày một lần.\n\n"
-        "# Sự cố bảo mật\n\n"
-        "Nhân viên báo cáo sự cố bảo mật cho bộ phận an ninh trong vòng 24 giờ."
+    "bao_mat.txt": (
+        "Điều 1. Chính sách mật khẩu\n"
+        "Mật khẩu phải có ít nhất 12 ký tự và được đổi định kỳ 90 ngày một lần.\n"
+        "Điều 2. Sự cố bảo mật\n"
+        "Nhân viên báo cáo sự cố bảo mật cho bộ phận an ninh trong vòng 24 giờ.\n"
+        "Điều 3. Thiết bị lưu trữ\n"
+        "Không sao chép dữ liệu mật ra thiết bị lưu trữ cá nhân."
     ),
 }
 

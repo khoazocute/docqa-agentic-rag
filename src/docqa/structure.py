@@ -1,16 +1,12 @@
-"""Structure-aware parsing: turn a file into sections (heading path + blocks) before chunking.
+"""Parse a Vietnamese legal text into sections (heading path + blocks) before chunking.
 
-The fixed-size splitter sees a document as flat text, so a chunk can start in the middle of one
-section and end in the next, and a table becomes a list of loose cells. Here every supported
-format is first read into the same small block model (heading, paragraph, table, caption), the
-blocks are grouped into sections by heading level, and each section becomes its own Document
-whose ``section`` metadata (the heading path, e.g. "2. Methods > 2.1 Goals") is embedded and
-indexed together with every chunk cut from it.
-
-Structure is detected in three tiers: declared (Word heading styles, Markdown ``#``), inferred
-(numbered headings such as "1.2", "Chương II", "Điều 5" in plain text) and none. When no
-plausible structure is found the caller falls back to the plain page-based loader, so a document
-without structure is chunked exactly as before.
+Every supported format (.docx, .pdf with a text layer, .txt) is read into the same small block
+model (heading, paragraph, table). Headings are the Phần / Chương / Mục / Điều lines, recognised
+by their text: official files mark them in bold, not with heading styles. Blocks are grouped
+into sections by heading level, and each article becomes its own Document whose ``section``
+metadata (e.g. "Chương V … > Điều 34. … > Khoản 1 (điểm a–e)") is embedded and indexed with
+every chunk cut from it. A file that is not a legal text (fewer than three "Điều N." headings)
+is not indexed.
 """
 
 from __future__ import annotations
@@ -23,37 +19,15 @@ from typing import Literal
 
 from llama_index.core.schema import Document
 
-from docqa.images import CaptionService, docx_paragraph_images, format_description
-
 logger = logging.getLogger(__name__)
 
-STRUCTURED_EXTENSIONS = (".docx", ".md", ".txt", ".pdf")  # .pdf: legal texts only
+STRUCTURED_EXTENSIONS = (".docx", ".pdf", ".txt")
 SECTION_SEPARATOR = " > "
 PARAGRAPH_SEPARATOR = "\n\n"
 
-# Captions are recognised by their text, whatever style the author used (some templates style
-# captions as headings, which would otherwise open bogus sections).
-CAPTION_RE = re.compile(
-    r"^(hình|bảng|biểu đồ|sơ đồ|figure|fig\.|table|chart)\s*\d+(\.\d+)*\s*[.:\-–]", re.IGNORECASE
-)
-# "Hình 2 Sơ đồ tổ chức" (no punctuation) is common too; accepted only for short lines that do
-# not end like a sentence, so body text such as "Hình 2 cho thấy ... ." is not taken as a caption.
-_LOOSE_CAPTION_RE = re.compile(
-    r"^(hình|bảng|biểu đồ|sơ đồ|figure|fig\.|table|chart)\s*\d+(\.\d+)*\s+\S", re.IGNORECASE
-)
-MAX_CAPTION_CHARS = 150
 _LIST_ITEM_RE = re.compile(r"^([-*•●▪–]|\d+[.)]|[a-zA-Z][.)])\s+")
 _SENTENCE_END = (".", "!", "?", ":", ";", "…")
-_WORD_HEADING_RE = re.compile(r"^heading\s*(\d)$", re.IGNORECASE)
-_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
-_MD_TABLE_SEPARATOR_RE = re.compile(r"^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$")
-# Numbered headings in plain text: "2.1 Goals", "Chương II ...", "Điều 5. ..."
-_NUMBERED_HEADING_RE = re.compile(r"^(\d+(?:\.\d+){0,4})\.?\s+(\S.*)$")
 _LEGAL_LEVELS = {"phần": 1, "chương": 2, "mục": 3, "điều": 4}
-_LEGAL_HEADING_RE = re.compile(
-    r"^(phần|chương|mục|điều)\s+([0-9]+|[ivxlcdm]+)\b[.:]?\s*(.*)$", re.IGNORECASE
-)
-MAX_HEADING_CHARS = 150
 
 # Vietnamese legal documents: "Phần thứ nhất", "Chương I", "Mục 1", "Điều 34. Tên điều". Official
 # files usually format these as bold body text rather than heading styles, and their clauses are
@@ -134,18 +108,16 @@ def _merge_legal_titles(blocks: list[Block]) -> list[Block]:
 
 @dataclass
 class Block:
-    kind: Literal["heading", "paragraph", "table", "caption", "image"]
-    text: str = ""  # for images: the generated description
+    kind: Literal["heading", "paragraph", "table"]
+    text: str = ""
     level: int = 0
     rows: list[list[str]] = field(default_factory=list)
-    label: str = ""  # for images: the figure caption, when there is one
 
 
 @dataclass
 class Section:
     path: list[str]
     blocks: list[Block] = field(default_factory=list)
-    is_table: bool = False
 
     @property
     def label(self) -> str:
@@ -156,12 +128,16 @@ class Section:
 
 
 # ----------------------------------------------------------------------------- readers
-def read_docx(path: Path, captions: CaptionService | None = None) -> list[Block]:
+def read_docx(path: Path) -> list[Block]:
+    """Paragraphs and tables of a legal .docx; [] when the file is not a legal text.
+
+    Official files mark "Chương I" / "Điều 5." with bold text, not heading styles, so headings
+    are recognised by their text, and chapter titles on the following line are joined.
+    """
     import docx
     from docx.table import Table
 
     blocks: list[Block] = []
-    budget = captions.new_budget() if captions else None
     for item in docx.Document(str(path)).iter_inner_content():
         if isinstance(item, Table):
             rows = [_row_cells(row) for row in item.rows]
@@ -171,56 +147,14 @@ def read_docx(path: Path, captions: CaptionService | None = None) -> list[Block]
             continue
         text = item.text.strip()
         if text:
-            style = (item.style.name if item.style is not None else "") or ""
-            blocks.append(_classify(text, _word_heading_level(item, style), style))
-        if captions is not None:
-            images = docx_paragraph_images(item)
-            if images:
-                context = path.name + "\n" + "\n".join(b.text for b in blocks[-3:] if b.text)
-                for description in captions.describe_all(images, context, budget):
-                    blocks.append(Block("image", description))
-    _label_images(blocks)
-    return _promote_legal_headings(blocks)
-
-
-def _promote_legal_headings(blocks: list[Block]) -> list[Block]:
-    """Official legal .docx files mark "Chương I" / "Điều 5." with bold text, not heading styles.
-
-    When a document has no usable heading styles but reads as a legal text, its Phần/Chương/
-    Mục/Điều lines become headings, and chapter titles on the following line are joined.
-    """
-    if sum(b.kind == "heading" for b in blocks) >= 2:
-        return blocks
+            blocks.append(Block("paragraph", text))
     if not is_legal_text([b.text for b in blocks if b.kind == "paragraph"]):
-        return blocks
+        return []
     promoted = []
     for block in blocks:
         level = legal_heading_level(block.text) if block.kind == "paragraph" else None
         promoted.append(Block("heading", block.text, level=level) if level else block)
     return _merge_legal_titles(promoted)
-
-
-def _label_images(blocks: list[Block]) -> None:
-    """Name each figure description after its caption ("Hình 5. ..."), which in Word
-    usually follows the picture and sometimes precedes it."""
-    for i, block in enumerate(blocks):
-        if block.kind != "image":
-            continue
-        for j in (i + 1, i - 1):
-            if 0 <= j < len(blocks) and blocks[j].kind == "caption":
-                block.label = blocks[j].text
-                break
-
-
-def _word_heading_level(paragraph, style: str) -> int | None:
-    match = _WORD_HEADING_RE.match(style.strip())
-    if match:
-        return int(match.group(1))
-    # Direct outline level (w:outlineLvl is 0-based) also marks a heading.
-    levels = paragraph._p.xpath("./w:pPr/w:outlineLvl/@w:val")
-    if levels and levels[0].isdigit() and int(levels[0]) < 9:
-        return int(levels[0]) + 1
-    return None
 
 
 def _row_cells(row) -> list[str]:
@@ -239,56 +173,23 @@ def _row_cells(row) -> list[str]:
     return cells
 
 
-def read_markdown(text: str) -> list[Block]:
-    blocks: list[Block] = []
-    paragraph: list[str] = []
-    table: list[list[str]] = []
-
-    def flush() -> None:
-        if paragraph:
-            blocks.append(_classify(" ".join(paragraph), None, ""))
-            paragraph.clear()
-        if table:
-            blocks.append(Block("table", rows=[row[:] for row in table]))
-            table.clear()
-
-    for raw in text.splitlines():
-        line = raw.strip()
-        heading = _MD_HEADING_RE.match(line)
-        if heading:
-            flush()
-            blocks.append(_classify(heading.group(2), len(heading.group(1)), ""))
-        elif line.startswith("|"):
-            if paragraph:
-                flush()
-            if not _MD_TABLE_SEPARATOR_RE.match(line):
-                table.append([c.strip() for c in line.strip("|").split("|")])
-        elif not line:
-            flush()
-        else:
-            if table:
-                flush()
-            paragraph.append(line)
-    flush()
-    return blocks
-
-
 def read_plain_text(text: str) -> list[Block]:
-    """Numbered or legal-style lines become headings, wherever they are.
+    """Blocks of a legal text in plain form; [] when the text is not a legal text.
 
-    Text copied from Word has one paragraph per line and no blank lines, while text extracted
-    from PDFs wraps sentences across lines. So every line is checked: headings, list items and
-    lines after a finished sentence start a new block; other lines continue the previous one.
+    Only Phần/Chương/Mục/Điều lines are headings: "1." starts a clause, not a section. Text
+    copied from Word has one paragraph per line and no blank lines, while text extracted from
+    PDFs wraps sentences across lines. So every line is checked: headings, list items and lines
+    after a finished sentence start a new block; other lines continue the previous one.
     """
+    lines = text.splitlines()
+    if not is_legal_text(lines):
+        return []
     blocks: list[Block] = []
     paragraph: list[str] = []
-    lines = text.splitlines()
-    # In legal texts only Phần/Chương/Mục/Điều are headings: "1." starts a clause, not a section.
-    heading_level = legal_heading_level if is_legal_text(lines) else infer_heading_level
 
     def flush() -> None:
         if paragraph:
-            blocks.append(_classify(" ".join(paragraph), None, ""))
+            blocks.append(Block("paragraph", " ".join(paragraph)))
             paragraph.clear()
 
     for raw in lines:
@@ -296,7 +197,7 @@ def read_plain_text(text: str) -> list[Block]:
         if not line:
             flush()
             continue
-        level = heading_level(line)
+        level = legal_heading_level(line)
         if level is not None:
             flush()
             blocks.append(Block("heading", line, level=level))
@@ -305,51 +206,17 @@ def read_plain_text(text: str) -> list[Block]:
             flush()
         paragraph.append(line)
     flush()
-    return _merge_legal_titles(blocks) if heading_level is legal_heading_level else blocks
-
-
-def infer_heading_level(line: str) -> int | None:
-    """Level of a numbered heading ("2.1 Goals" -> 2, "Điều 5. ..." -> 4), else None."""
-    if len(line) > MAX_HEADING_CHARS or line.endswith((".", ",", ";", ":")):
-        return None
-    legal = _LEGAL_HEADING_RE.match(line)
-    if legal:
-        return _LEGAL_LEVELS[legal.group(1).lower()]
-    numbered = _NUMBERED_HEADING_RE.match(line)
-    if numbered and len(numbered.group(2).split()) <= 15:
-        return numbered.group(1).count(".") + 1
-    return None
-
-
-def _classify(text: str, heading_level: int | None, style: str) -> Block:
-    loose_caption = (
-        _LOOSE_CAPTION_RE.match(text)
-        and len(text) <= MAX_CAPTION_CHARS
-        and not text.endswith((".", "!", "?"))
-    )
-    if CAPTION_RE.match(text) or loose_caption or style.strip().lower() == "caption":
-        return Block("caption", text)
-    if heading_level is not None and len(text) <= MAX_HEADING_CHARS:
-        return Block("heading", text, level=heading_level)
-    return Block("paragraph", text)
+    return _merge_legal_titles(blocks)
 
 
 # ----------------------------------------------------------------------------- sections
 def render_block(block: Block) -> str:
-    if block.kind == "table":
-        return render_table(block.rows)
-    if block.kind == "image":
-        return format_description(block.text, block.label or "hình")
-    return block.text
+    return render_table(block.rows) if block.kind == "table" else block.text
 
 
 def render_table(rows: list[list[str]]) -> str:
-    """One line per data row as "header: value" pairs, so every cell keeps its row and column.
-
-    A flat dump ("Chatbase", "Không", "Hạn chế") loses which value belongs to which product;
-    "Tiêu chí: Đa mô hình LLM; Chatbase: Hạn chế (1 model/bot)" does not, and rows can be
-    split between chunks without losing the header.
-    """
+    """One line per data row as "header: value" pairs, so every cell keeps its row and column,
+    and rows can be split between chunks without losing the header."""
     width = max(len(r) for r in rows)
     if len(rows) < 2 or width < 2:
         return PARAGRAPH_SEPARATOR.join(" | ".join(c for c in r if c) for r in rows)
@@ -369,18 +236,14 @@ def render_table(rows: list[list[str]]) -> str:
 
 def build_sections(blocks: list[Block]) -> list[Section] | None:
     """Group blocks under their heading path. Returns None when the structure is not plausible."""
-    blocks = _demote_document_title(blocks)
     headings = [b for b in blocks if b.kind == "heading"]
-    content = [b for b in blocks if b.kind in ("paragraph", "table", "image")]
+    content = [b for b in blocks if b.kind in ("paragraph", "table")]
     if len(headings) < 2 or len(headings) > 2 * max(len(content), 1):
-        # No structure, or "headings" everywhere (e.g. bold lines misread as titles). One heading
-        # per paragraph (FAQ-style documents) is still a plausible structure.
         return None
 
     sections: list[Section] = []
     stack: list[tuple[int, str]] = []
     current = Section(path=[])
-    pending_caption: Block | None = None
 
     def close() -> None:
         nonlocal current
@@ -395,49 +258,20 @@ def build_sections(blocks: list[Block]) -> list[Section] | None:
                 stack.pop()
             stack.append((block.level, block.text))
             current = Section(path=[title for _, title in stack])
-        elif block.kind == "caption":
-            pending_caption = block
-            current.blocks.append(block)
         elif block.kind == "table":
-            # A table is its own section, titled by its caption when it has one, so its chunks
-            # never mix with prose and always carry the table name.
-            caption = pending_caption.text if pending_caption else None
-            if caption and current.blocks and current.blocks[-1] is pending_caption:
-                current.blocks.pop()
+            # A table is its own section, so its chunks never mix with prose.
             close()
-            path = current.path + ([caption] if caption else [])
-            sections.append(Section(path=path, blocks=[block], is_table=bool(caption)))
-            pending_caption = None
+            sections.append(Section(path=current.path, blocks=[block]))
         else:
-            pending_caption = None
             current.blocks.append(block)
     close()
     return sections
 
 
-def _demote_document_title(blocks: list[Block]) -> list[Block]:
-    """A lone top-level heading that opens the document is its title, not a section.
-
-    Kept in the path it would be repeated in every chunk's breadcrumb, where its generic words
-    ("company", "policy") add BM25 noise; the file name already identifies the document.
-    """
-    headings = [b for b in blocks if b.kind == "heading"]
-    if len(headings) < 2:
-        return blocks
-    top = min(h.level for h in headings)
-    first = headings[0]
-    if first.level != top or sum(h.level == top for h in headings) != 1:
-        return blocks
-    return [Block("paragraph", b.text) if b is first else b for b in blocks]
-
-
 def merge_short_sections(sections: list[Section], min_chars: int) -> list[list[Section]]:
-    """Group a short prose section (often a parent's intro line) with the following sections.
-
-    Captioned tables always stay on their own; short uncaptioned tables (cover pages, signature
-    boxes) are merged like prose so they do not become tiny chunks that BM25 over-scores.
-    Legal articles ("Điều N.") also stay on their own, however short: a chunk that mixes two
-    articles cannot be cited precisely.
+    """Group a short section (a chapter's title, a signature box) with the following sections,
+    so it does not become a tiny chunk that BM25 over-scores. Articles ("Điều N.") stay on their
+    own, however short: a chunk that mixes two articles cannot be cited precisely.
     """
     groups: list[list[Section]] = []
     current: list[Section] = []
@@ -448,18 +282,12 @@ def merge_short_sections(sections: list[Section], min_chars: int) -> list[list[S
                 current = []
             groups.append([section])
             continue
-        if section.is_table:
-            if current:
-                groups.append(current)
-                current = []
-            groups.append([section])
-            continue
         current.append(section)
         if sum(len(s.text()) for s in current) >= min_chars:
             groups.append(current)
             current = []
     if current:
-        if groups and not groups[-1][0].is_table:
+        if groups:
             groups[-1].extend(current)
         else:
             groups.append(current)
@@ -489,29 +317,23 @@ def _group_label(group: list[Section]) -> str:
 
 # ----------------------------------------------------------------------------- entry point
 def read_legal_pdf(path: Path) -> list[Block]:
-    """Structure for PDFs that are legal texts; other PDFs keep page-based splitting.
-
-    A PDF has no heading markup and wraps lines, so generic numbered-heading inference would take
-    wrapped clauses ("1. Nhà nước thu hồi đất trong các trường hợp") for headings. Legal texts
-    have unambiguous article headings, so only they are parsed structurally; for any other PDF
-    no blocks are returned and the page-based loader is used.
-    """
+    """Blocks of a PDF with a text layer (scanned PDFs have no text and yield [])."""
     from pypdf import PdfReader
 
     text = "\n".join((page.extract_text() or "") for page in PdfReader(str(path)).pages)
-    if not is_legal_text(text.splitlines()):
-        return []
     return read_plain_text(text)
 
 
-def read_blocks(path: Path, captions: CaptionService | None = None) -> list[Block]:
+def read_blocks(path: Path) -> list[Block]:
+    """Blocks of a legal text; [] for unsupported files and files that are not legal texts."""
     suffix = path.suffix.lower()
     if suffix == ".docx":
-        return read_docx(path, captions)
+        return read_docx(path)
     if suffix == ".pdf":
         return read_legal_pdf(path)
-    text = path.read_text(encoding="utf-8", errors="replace")
-    return read_markdown(text) if suffix == ".md" else read_plain_text(text)
+    if suffix == ".txt":
+        return read_plain_text(path.read_text(encoding="utf-8", errors="replace"))
+    return []
 
 
 # ----------------------------------------------------------------------------- legal clauses
@@ -552,6 +374,19 @@ def _parse_clauses(paragraphs: list[str]) -> tuple[list[str], list[_Clause]]:
         else:
             intro.append(text)
     return intro, clauses
+
+
+def legal_excerpt(text: str, clause: str | None, point: str | None = None) -> str:
+    """Extract a named clause or point from the article's original paragraphs."""
+    paragraphs = [paragraph.strip() for paragraph in text.split(PARAGRAPH_SEPARATOR)]
+    _, clauses = _parse_clauses([paragraph for paragraph in paragraphs if paragraph])
+    for unit in clauses:
+        if unit.number != clause:
+            continue
+        if point is None:
+            return unit.text()
+        return next((content for label, content in unit.points if label == point), "")
+    return ""
 
 
 def legal_units(paragraphs: list[str], budget: int = LEGAL_UNIT_TOKENS) -> list[tuple[str, str]]:
@@ -641,10 +476,9 @@ def structured_documents(
     min_chars: int,
     excluded_embed: list[str],
     excluded_llm: list[str],
-    captions: CaptionService | None = None,
     chunk_tokens: int = 512,
 ) -> list[Document] | None:
-    """One Document per (merged) section, or None when the file has no usable structure.
+    """One Document per (merged) section, or None when the file is not a legal text.
 
     Legal articles longer than one chunk become one Document per group of clauses or points,
     labelled down to the clause: "Chương V … > Điều 34. … > Khoản 1 (điểm a–e)". The text
@@ -653,7 +487,7 @@ def structured_documents(
     """
     if path.suffix.lower() not in STRUCTURED_EXTENSIONS:
         return None
-    sections = build_sections(read_blocks(path, captions))
+    sections = build_sections(read_blocks(path))
     if not sections:
         return None
 

@@ -9,7 +9,7 @@ Layout::
 
 Every write goes to a brand-new version folder and only then is ``CURRENT`` switched, so a
 failure half-way through a rebuild never corrupts the index that is serving queries. Other
-processes (API, ADK web, CLI) notice the new version and reload it.
+processes (API, CLI) notice the new version and reload it.
 """
 
 from __future__ import annotations

@@ -15,12 +15,10 @@ dist/
 storage/*
 !storage/.gitkeep
 
-# Local documents: only the fictional demo set is versioned
-data/*
-!data/demo/
-data/demo/uploads/
+# Local documents (the law files and uploads)
+data/
 
-# ADK local session databases (chat history)
+# Leftovers of the removed ADK agent (local chat history)
 .adk/
 **/.adk/
 
@@ -33,5 +31,6 @@ review_pdf_text.txt
 # Eval sets built on private or third-party documents
 eval/private/
 
-# Third-party material used for local evaluation only (copyrighted)
+# Third-party material kept locally for reference (copyrighted)
 docs/RAG.pdf
+

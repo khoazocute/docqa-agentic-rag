@@ -1,8 +1,8 @@
-"""Public data contracts shared by the engine, ADK tools, API and evaluation."""
+"""Public data contracts shared by the engine, API and evaluation."""
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -14,7 +14,8 @@ class Source(BaseModel):
     file: str
     page: str | None = None
     section: str | None = Field(
-        default=None, description="Heading path of the chunk, e.g. '2. Methods > 2.1 Goals'."
+        default=None,
+        description="Heading path of the chunk, e.g. 'Chương III … > Điều 63. … > Khoản 2'.",
     )
     score: float = Field(description="Final ranking score (RRF in hybrid mode).")
     vector_score: float | None = None
@@ -24,7 +25,7 @@ class Source(BaseModel):
     exact: bool = Field(
         default=False, description="Retrieved because the question named it (e.g. 'Điều 63')."
     )
-    # Legal texts only (empty otherwise): parsed from ``section``.
+    # Parsed from ``section`` (empty for parts outside articles, e.g. the preamble).
     article: int | None = None
     article_title: str | None = None
     chapter: str | None = None
@@ -85,7 +86,9 @@ class SyncReport(BaseModel):
     added: list[str] = Field(default_factory=list)
     updated: list[str] = Field(default_factory=list)
     deleted: list[str] = Field(default_factory=list)
-    failed: list[str] = Field(default_factory=list, description="Files that could not be parsed.")
+    failed: list[str] = Field(
+        default_factory=list, description="Files that could not be parsed or are not legal texts."
+    )
     unchanged: int = 0
     documents: int = 0
     chunks: int = 0
@@ -112,47 +115,3 @@ class IndexStats(BaseModel):
     vector_store: str
     embed_model: str
     llm_model: str
-
-
-class Passage(BaseModel):
-    """A retrieved excerpt handed to the agent as evidence. Cite it in answers as [#id]."""
-
-    id: str = Field(description="Short stable id of the chunk (prefix of the node id).")
-    file: str
-    page: str | None = None
-    section: str | None = Field(
-        default=None, description="Heading path of the chunk, e.g. '2. Methods > 2.1 Goals'."
-    )
-    score: float | None = None
-    text: str
-
-
-class PassageSearch(BaseModel):
-    status: Literal["ok", "not_found", "error"]
-    passages: list[Passage] = Field(default_factory=list)
-    reason: str | None = None
-
-
-class AnswerCheck(BaseModel):
-    """Result of verifying a draft answer against the passages it cites."""
-
-    status: Literal["ok", "unsupported", "unknown"]
-    cited_ids: list[str] = Field(default_factory=list)
-    unknown_ids: list[str] = Field(default_factory=list, description="Cited ids that do not exist.")
-    uncited_sentences: list[str] = Field(default_factory=list)
-    unsupported_claims: list[str] = Field(default_factory=list)
-
-
-class AgentStep(BaseModel):
-    tool: str
-    args: dict[str, Any] = Field(default_factory=dict)
-    result: str = ""
-
-
-class ChatResponse(BaseModel):
-    session_id: str
-    answer: str
-    sources: list[Source] = Field(default_factory=list)
-    tool_calls: list[str] = Field(default_factory=list)
-    steps: list[AgentStep] = Field(default_factory=list)
-    llm_calls: int = 0

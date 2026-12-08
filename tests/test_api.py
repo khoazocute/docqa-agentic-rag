@@ -3,13 +3,7 @@ from fastapi.testclient import TestClient
 
 from docqa.api.app import create_app
 from docqa.engine import DocQAEngine
-from docqa.schemas import ChatResponse
 from tests.conftest import FakeEmbedding, FakeLLM
-
-
-class StubChat:
-    async def chat(self, message, session_id=None):
-        return ChatResponse(session_id=session_id or "new", answer=f"echo: {message}")
 
 
 @pytest.fixture
@@ -18,7 +12,7 @@ def make_client(settings):
         engine = DocQAEngine(
             settings.with_overrides(**overrides), llm=FakeLLM(), embed_model=FakeEmbedding()
         )
-        return TestClient(create_app(lambda: engine, chat_provider=StubChat))
+        return TestClient(create_app(lambda: engine))
 
     return factory
 
@@ -36,30 +30,35 @@ def test_query_endpoint(make_client):
     ).json()
 
     assert body["status"] == "ok"
-    assert body["sources"][0]["file"] == "bao_mat.md"
+    assert body["sources"][0]["file"] == "bao_mat.txt"
 
 
 def test_query_validation(make_client):
     assert make_client().post("/query", json={"question": ""}).status_code == 422
 
 
-def test_chat_endpoint(make_client):
-    body = make_client().post("/chat", json={"message": "xin chào", "session_id": "s1"}).json()
-    assert body["session_id"] == "s1" and body["answer"] == "echo: xin chào"
-    assert body["sources"] == [] and body["steps"] == [] and body["llm_calls"] == 0
-
-
 def test_upload_list_delete(make_client):
     client = make_client()
     client.get("/stats")  # build the initial index first
-    files = {
-        "file": ("gui_xe.md", "Phí gửi xe máy là 100.000 đồng mỗi tháng.".encode(), "text/markdown")
-    }
+    law = "\n".join(f"Điều {n}. Phí gửi xe loại {n}\nPhí là {n}00.000 đồng." for n in (1, 2, 3))
+    files = {"file": ("gui_xe.txt", law.encode(), "text/plain")}
 
-    assert client.post("/documents", files=files).json()["added"] == ["uploads/gui_xe.md"]
-    assert "uploads/gui_xe.md" in [d["source"] for d in client.get("/documents").json()]
-    assert client.delete("/documents/uploads/gui_xe.md").json()["deleted"] == ["uploads/gui_xe.md"]
-    assert client.delete("/documents/uploads/gui_xe.md").status_code == 404
+    assert client.post("/documents", files=files).json()["added"] == ["uploads/gui_xe.txt"]
+    assert "uploads/gui_xe.txt" in [d["source"] for d in client.get("/documents").json()]
+    assert client.delete("/documents/uploads/gui_xe.txt").json()["deleted"] == [
+        "uploads/gui_xe.txt"
+    ]
+    assert client.delete("/documents/uploads/gui_xe.txt").status_code == 404
+
+
+def test_upload_of_a_non_legal_text_is_reported(make_client):
+    client = make_client()
+    client.get("/stats")
+    files = {"file": ("ghi_chu.txt", "Ghi chú họp nhóm tuần này.".encode(), "text/plain")}
+
+    report = client.post("/documents", files=files).json()
+    assert report["added"] == [] and report["failed"] == ["uploads/ghi_chu.txt"]
+    assert client.post("/chat", json={"message": "x"}).status_code == 404  # no agent endpoint
 
 
 def test_upload_rejects_bad_files(make_client):

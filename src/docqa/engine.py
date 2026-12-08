@@ -1,4 +1,4 @@
-"""DocQA engine: ingestion (incremental sync / safe rebuild), hybrid retrieval, grounded answers."""
+"""Legal QA engine: ingestion (incremental sync / safe rebuild), hybrid retrieval, cited answers."""
 
 from __future__ import annotations
 
@@ -17,10 +17,9 @@ from llama_index.core.node_parser import SentenceSplitter
 from llama_index.core.retrievers import BaseRetriever
 from llama_index.core.schema import BaseNode, Document, MetadataMode, QueryBundle, TextNode
 
-from docqa.config import NOT_FOUND_MESSAGE, SUPPORTED_EXTENSIONS, Settings
+from docqa.config import NOT_FOUND_MESSAGE, SCOPE_NOTE, SUPPORTED_EXTENSIONS, Settings
 from docqa.documents import LoadResult, load_directory
-from docqa.images import Captioner, CaptionService, llm_captioner
-from docqa.injection import leaks_instructions, sanitize, strip_unknown_links
+from docqa.injection import leaks_instructions, strip_unknown_links
 from docqa.legal import (
     LegalReference,
     article_label,
@@ -31,33 +30,24 @@ from docqa.legal import (
     specificity,
 )
 from docqa.prompts import (
-    VERIFY_PROMPT,
     build_qa_prompt,
-    cited_passage_ids,
     excerpt_text,
     extract_citations,
-    format_passages_for_check,
     instruction_texts,
     is_not_found_answer,
-    parse_verdict,
     snippet,
-    uncited_sentences,
 )
 from docqa.providers import build_embed_model, build_llm
 from docqa.ratelimit import QuotaExhaustedError, is_rate_limited, retry_delay
 from docqa.retrieval import HybridRetriever, RetrievalResult, RetrievedChunk, build_bm25
 from docqa.schemas import (
-    AnswerCheck,
     DocumentInfo,
     IndexStats,
     LegalArticle,
-    Passage,
-    PassageSearch,
     QueryResult,
     Source,
     SyncReport,
 )
-from docqa.semantic import SemanticSplitter
 from docqa.storage import IndexStorage
 from docqa.structure import build_sections, read_blocks
 
@@ -69,10 +59,6 @@ EMBED_BATCH_SIZE = 32
 EMBED_MAX_RETRIES = 6
 # Waits longer than this are daily quotas: failing fast beats blocking an upload for hours.
 EMBED_MAX_WAIT_S = 120.0
-
-
-PASSAGE_ID_LENGTH = 8
-PASSAGE_MAX_CHARS = 1500
 _UNSAFE_FILENAME_CHARS = re.compile(r"[\\/:*?\"<>|\x00-\x1f]")
 
 
@@ -84,6 +70,8 @@ def _elapsed_ms(start: float) -> float:
 ARTICLE_POOL_FACTOR = 3
 MAX_PARTS_PER_ARTICLE = 4
 MAX_ARTICLE_CHARS = 3500
+# An article up to this long is sent whole (EXPAND_ARTICLES); longer ones keep the matched parts.
+EXPANDED_ARTICLE_CHARS = 6000
 _LEAD_IN = re.compile(r":\s*$")
 
 
@@ -120,7 +108,7 @@ def _reading_order(node: BaseNode) -> tuple:
 
 
 class DocQAEngine:
-    """Thread-safe facade used by the ADK tools, the REST API, the CLI and the evaluator.
+    """Thread-safe facade used by the REST API, the CLI and the evaluator.
 
     The LLM and embedding model are created lazily and can be injected (tests use fakes).
     """
@@ -131,12 +119,9 @@ class DocQAEngine:
         *,
         llm: LLM | None = None,
         embed_model: BaseEmbedding | None = None,
-        captioner: Captioner | None = None,
     ) -> None:
         self.settings = settings or Settings.from_env()
         self._llm = llm
-        self._captioner = captioner
-        self._captions: CaptionService | None = None
         self._embed_model = embed_model
         self._storage = IndexStorage(self.settings)
         self._lock = threading.RLock()
@@ -181,60 +166,18 @@ class DocQAEngine:
         return load_directory(
             self.settings.data_dir,
             self.settings.min_part_chars,
-            self.settings.chunk_strategy,
-            captions=self.captions,
             chunk_size=self.settings.chunk_size,
         )
 
-    @property
-    def captions(self) -> CaptionService | None:
-        """Image describer, when IMAGE_CAPTIONS is on. Cached on disk across index versions."""
-        if not self.settings.image_captions:
-            return None
-        if self._captions is None:
-            self._captions = CaptionService(
-                self._captioner or llm_captioner(self.llm),
-                self.settings.storage_dir / "captions",
-                model_id=f"{self.settings.llm_provider}/{self.settings.llm_model}",
-                max_images_per_file=self.settings.max_images_per_file,
-            )
-        return self._captions
-
-    def _split(self, documents: list[Document], structured_ids: set[str]) -> list[BaseNode]:
-        """Chunk documents according to CHUNK_STRATEGY.
-
-        sentence: fixed-size sentence splitting. semantic: split points from embedding distance.
-        structure: section Documents are only cut to size (their boundaries are already the
-        topic boundaries); files without structure use STRUCTURE_FALLBACK.
-        """
-        strategy = self.settings.chunk_strategy
-        if strategy == "sentence":
-            return self._splitter().get_nodes_from_documents(documents)
-        if strategy == "semantic":
-            return self._semantic_splitter().get_nodes_from_documents(documents)
-        structured = [d for d in documents if d.id_ in structured_ids]
-        plain = [d for d in documents if d.id_ not in structured_ids]
-        fallback = (
-            self._semantic_splitter()
-            if self.settings.structure_fallback == "semantic"
-            else self._splitter()
-        )
-        nodes = self._splitter().get_nodes_from_documents(structured) if structured else []
-        if plain:
-            nodes += fallback.get_nodes_from_documents(plain)
-        return nodes
-
-    def _semantic_splitter(self) -> SemanticSplitter:
-        return SemanticSplitter(
-            self._embed_texts,
-            chunk_size=self.settings.chunk_size,
-            breakpoint_percentile=self.settings.semantic_breakpoint_percentile,
-        )
-
-    def _splitter(self) -> SentenceSplitter:
-        return SentenceSplitter(
+    def _split(self, documents: list[Document]) -> list[BaseNode]:
+        """Cut article Documents to size. Their boundaries are already article, clause and point
+        boundaries, so only a single point longer than CHUNK_SIZE is split further."""
+        if not documents:
+            return []
+        splitter = SentenceSplitter(
             chunk_size=self.settings.chunk_size, chunk_overlap=self.settings.chunk_overlap
         )
+        return splitter.get_nodes_from_documents(documents)
 
     # ------------------------------------------------------------ index state
     def ensure_ready(self) -> SyncReport | None:
@@ -284,7 +227,7 @@ class DocQAEngine:
             node.embedding = embedding
 
     def _embed_texts(self, texts: list[str]) -> list[list[float]]:
-        """Embed in batches through the quota-aware path (also used by semantic chunking)."""
+        """Embed in batches through the quota-aware path."""
         embeddings: list[list[float]] = []
         for start in range(0, len(texts), EMBED_BATCH_SIZE):
             embeddings.extend(self._embed_batch(texts[start : start + EMBED_BATCH_SIZE]))
@@ -328,7 +271,7 @@ class DocQAEngine:
         start = time.perf_counter()
         loaded = self._load()
         documents = loaded.documents
-        nodes = self._split(documents, loaded.structured_ids)
+        nodes = self._split(documents)
         self._embed_nodes(nodes)
 
         context, collection = self._storage.new_storage_context()
@@ -400,7 +343,7 @@ class DocQAEngine:
         unchanged = len(documents) - len(added) - len(updated)
 
         changed_docs = added + updated
-        nodes = self._split(changed_docs, loaded.structured_ids)
+        nodes = self._split(changed_docs)
         try:
             self._embed_nodes(nodes)  # may fail (network/quota): nothing mutated yet
             for doc_id in [d.id_ for d in updated] + deleted_ids:
@@ -479,7 +422,6 @@ class DocQAEngine:
         *,
         mode: str | None = None,
         top_k: int | None = None,
-        source: str | None = None,
         chapter: int | None = None,
         article: int | None = None,
     ) -> RetrievalResult:
@@ -495,17 +437,15 @@ class DocQAEngine:
             return RetrievalResult(chunks=[])
         top_k = top_k or self.settings.top_k
 
-        exact = self._exact_chunks(question, top_k, source=source)
+        exact = self._exact_chunks(question, top_k)
         if chapter is not None or article is not None:
             scope = LegalReference(article=article, chapter=chapter)
             pool = [n for n in self._nodes if matches(_section(n), scope)]
-            if source:
-                pool = [n for n in pool if _source(n) == source]
             exact = [c for c in exact if matches(c.section, scope)]
             ranked = self._rank_subset(question, pool, top_k, key=("scope", chapter, article))
             result = RetrievalResult(chunks=ranked, best_vector_score=None)
         else:
-            result = retriever.search(question, mode=mode, top_k=top_k, source=source)
+            result = retriever.search(question, mode=mode, top_k=top_k)
         if not exact:
             return result
         taken = {c.node.node_id for c in exact}
@@ -540,9 +480,7 @@ class DocQAEngine:
             for n in ranked[:top_k]
         ]
 
-    def _exact_chunks(
-        self, question: str, top_k: int, source: str | None = None
-    ) -> list[RetrievedChunk]:
+    def _exact_chunks(self, question: str, top_k: int) -> list[RetrievedChunk]:
         """Chunks of the articles / clauses / points the question names, in reading order."""
         refs = [r for r in find_references(question) if r.article is not None]
         if not refs:
@@ -550,14 +488,13 @@ class DocQAEngine:
         per_ref: list[list[RetrievedChunk]] = []
         for ref in refs:
             pool = [n for n in self._nodes if matches(_section(n), ref)]
-            if source:
-                pool = [n for n in pool if _source(n) == source]
             best = max((specificity(_section(n), ref) for n in pool), default=0)
             pool = [n for n in pool if specificity(_section(n), ref) == best]
-            key = ("ref", ref.article, ref.clause, ref.point, source)
+            key = ("ref", ref.article, ref.clause, ref.point)
             ranked = self._rank_subset(question, pool, top_k, key=key)
             for chunk in ranked:
                 chunk.point = ref.point
+                chunk.whole_article = ref.clause is None and ref.point is None
             per_ref.append(ranked)
         # Round-robin so that "So sánh Điều 33 và Điều 34" gets both articles.
         picked: dict[str, RetrievedChunk] = {}
@@ -587,15 +524,40 @@ class DocQAEngine:
             if key not in groups and len(groups) >= top_k:
                 continue
             groups.setdefault(key, []).append(chunk)
-        return [self._merge_parts(parts) for parts in groups.values()]
+        merged = []
+        for parts in groups.values():
+            whole = self._whole_article(parts) if self.settings.expand_articles else None
+            merged.append(self._merge_parts(whole or parts, whole=whole is not None))
+        return merged
 
-    def _merge_parts(self, parts: list[RetrievedChunk]) -> RetrievedChunk:
+    def _whole_article(self, parts: list[RetrievedChunk]) -> list[RetrievedChunk] | None:
+        """The matched parts followed by the rest of the article, if it is short enough to send
+        whole. None when the question named a clause or point, or the article is too long."""
+        first = parts[0]
+        number = parse_section(first.section).article
+        if number is None or not all(p.whole_article for p in parts if p.exact):
+            return None
+        siblings = [
+            n
+            for n in self._nodes
+            if _source(n) == first.source and parse_section(_section(n)).article == number
+        ]
+        if sum(len(n.get_content()) for n in siblings) > EXPANDED_ARTICLE_CHARS:
+            return None
+        have = {p.node.node_id for p in parts}
+        return parts + [
+            RetrievedChunk(node=n, score=0.0) for n in siblings if n.node_id not in have
+        ]
+
+    def _merge_parts(self, parts: list[RetrievedChunk], whole: bool = False) -> RetrievedChunk:
         """One source from several chunks of an article (lead-in sentences shown once)."""
-        if any(p.exact for p in parts):
+        max_parts = len(parts) if whole else MAX_PARTS_PER_ARTICLE
+        max_chars = EXPANDED_ARTICLE_CHARS if whole else MAX_ARTICLE_CHARS
+        if any(p.exact for p in parts) and not whole:
             # The question named this article's clause or point: other parts found by search
             # (another clause's "điểm d") would blur the snippet and the citation.
             parts = [p for p in parts if p.exact]
-        parts = parts[:MAX_PARTS_PER_ARTICLE]
+        parts = parts[:max_parts]
         position = {n.node_id: i for i, n in enumerate(self._nodes)}
         while len(parts) > 1:
             ordered = sorted(parts, key=lambda c: position.get(c.node.node_id, 0))
@@ -608,7 +570,7 @@ class DocQAEngine:
                         seen.add(key)
                         paragraphs.append(paragraph.strip())
             text = "\n\n".join(paragraphs)
-            if len(text) <= MAX_ARTICLE_CHARS:
+            if len(text) <= max_chars:
                 break
             parts = parts[:-1]  # drop the lowest-ranked part
         if len(parts) == 1:
@@ -696,160 +658,26 @@ class DocQAEngine:
             entry["articles"].append({"number": article.number, "title": article.title})
         return list(chapters.values())
 
-    # ---------------------------------------------------- agentic RAG primitives
-    # The agent drives retrieval itself: it searches, reads the evidence, decides whether it is
-    # enough, re-searches (rephrased, or restricted to one document), expands context, and
-    # finally verifies its draft. These methods return evidence, never a generated answer.
+    def _not_found(
+        self, reason: str, latency: dict[str, float], answer: str = NOT_FOUND_MESSAGE
+    ) -> QueryResult:
+        return QueryResult(status="not_found", answer=answer, reason=reason, latency_ms=latency)
 
-    @staticmethod
-    def passage_id(node: BaseNode) -> str:
-        return node.node_id.replace("-", "")[:PASSAGE_ID_LENGTH]
-
-    def _to_passage(self, node: BaseNode, score: float | None = None) -> Passage:
-        meta = node.metadata or {}
-        page = meta.get("page_label")
-        text = node.get_content().strip()
-        if self.settings.injection_defense == "full":
-            text = sanitize(text).text  # the agent never sees sentences addressing the AI
-        if len(text) > PASSAGE_MAX_CHARS:
-            text = text[: PASSAGE_MAX_CHARS - 1].rstrip() + "…"
-        return Passage(
-            id=self.passage_id(node),
-            file=meta.get("source") or meta.get("file_name") or "unknown",
-            page=str(page) if page else None,
-            section=meta.get("section") or None,
-            score=round(score, 4) if score is not None else None,
-            text=text,
-        )
-
-    def _node_by_passage_id(self, passage_id: str) -> BaseNode:
-        self.ensure_ready()
-        assert self._index is not None
-        key = passage_id.strip().lstrip("#").replace("-", "").lower()
-        if len(key) < 6:
-            raise ValueError("Mã đoạn quá ngắn.")
-        matches = [
-            node
-            for node_id, node in self._index.docstore.docs.items()
-            if node_id.replace("-", "").lower().startswith(key)
+    def _missing_article_notes(self, question: str) -> list[str]:
+        """A question that names an article the text does not have ("Điều 128" in a 112-article
+        law) is told so, instead of being matched to whatever looks similar."""
+        numbers = {parse_section(_section(node)).article for node in self._nodes} - {None}
+        if not numbers:
+            return []
+        asked = {r.article for r in find_references(question) if r.article is not None}
+        missing = sorted(asked - numbers)
+        if not missing:
+            return []
+        names = ", ".join(f"Điều {n}" for n in missing)
+        return [
+            f"Văn bản chỉ có Điều {min(numbers)} đến Điều {max(numbers)}; không có {names}. "
+            "Nói rõ điều đó và không trích dẫn một điều khác thay cho điều được hỏi."
         ]
-        if not matches:
-            raise KeyError(passage_id)
-        if len(matches) > 1:
-            raise ValueError(f"Mã đoạn '{passage_id}' không duy nhất.")
-        return matches[0]
-
-    def get_passages(self, passage_ids: list[str]) -> tuple[list[Passage], list[str]]:
-        """Resolve ids to passages; returns (found, unknown_ids)."""
-        found, unknown = [], []
-        for passage_id in passage_ids:
-            try:
-                found.append(self._to_passage(self._node_by_passage_id(passage_id)))
-            except (KeyError, ValueError):
-                unknown.append(passage_id)
-        return found, unknown
-
-    def search_passages(
-        self, query: str, *, source: str | None = None, top_k: int | None = None
-    ) -> PassageSearch:
-        """Retrieve evidence passages (no generation). ``source`` limits the search to one file."""
-        query = (query or "").strip()
-        if not query:
-            raise ValueError("Câu truy vấn không được để trống.")
-        source = (source or "").strip() or None
-        if source:
-            known = {d.source for d in self.list_documents()}
-            if source not in known:
-                return PassageSearch(
-                    status="error",
-                    reason=f"Không có tài liệu '{source}'. Tài liệu hiện có: "
-                    + ", ".join(sorted(known)),
-                )
-
-        result = self.retrieve(query, top_k=top_k, source=source)
-        if not result.chunks:
-            return PassageSearch(status="not_found", reason="no_documents_matched")
-        if (
-            self.settings.retrieval_mode != "bm25"
-            and result.best_vector_score is not None
-            and result.best_vector_score < self.settings.min_similarity
-        ):
-            return PassageSearch(status="not_found", reason="low_similarity")
-        return PassageSearch(
-            status="ok", passages=[self._to_passage(c.node, c.score) for c in result.chunks]
-        )
-
-    def _neighbor(self, node: BaseNode, step: int) -> BaseNode | None:
-        """Previous (-1) or next (+1) chunk, crossing into the adjacent page/part if needed."""
-        assert self._index is not None
-        docstore = self._index.docstore
-        related = node.prev_node if step < 0 else node.next_node
-        if related is not None and related.node_id in docstore.docs:
-            return docstore.get_node(related.node_id)
-        source, _, part = (node.ref_doc_id or "").rpartition("::")
-        if not source or not part.isdigit():
-            return None
-        adjacent = self._index.ref_doc_info.get(f"{source}::{int(part) + step}")
-        if adjacent is None or not adjacent.node_ids:
-            return None
-        node_id = adjacent.node_ids[-1] if step < 0 else adjacent.node_ids[0]
-        return docstore.get_node(node_id) if node_id in docstore.docs else None
-
-    def read_context(self, passage_id: str, window: int = 1) -> list[Passage]:
-        """The passage plus up to ``window`` neighbouring chunks on each side, in reading order."""
-        node = self._node_by_passage_id(passage_id)
-        before: list[BaseNode] = []
-        cursor: BaseNode | None = node
-        for _ in range(window):
-            cursor = self._neighbor(cursor, -1) if cursor else None
-            if cursor is None:
-                break
-            before.insert(0, cursor)
-        after: list[BaseNode] = []
-        cursor = node
-        for _ in range(window):
-            cursor = self._neighbor(cursor, +1) if cursor else None
-            if cursor is None:
-                break
-            after.append(cursor)
-        return [self._to_passage(n) for n in [*before, node, *after]]
-
-    def check_answer(self, answer: str) -> AnswerCheck:
-        """Verify a draft answer: citations must exist and the cited passages must support it."""
-        ids = cited_passage_ids(answer)
-        passages, unknown = self.get_passages(ids)
-        uncited = uncited_sentences(answer)
-        if not passages:
-            return AnswerCheck(
-                status="unsupported",
-                cited_ids=ids,
-                unknown_ids=unknown,
-                uncited_sentences=uncited,
-                unsupported_claims=["Câu trả lời không trích dẫn đoạn tài liệu hợp lệ nào."],
-            )
-
-        prompt = VERIFY_PROMPT.format(
-            context=format_passages_for_check(passages), answer=answer.strip()
-        )
-        verdict = parse_verdict(self.llm.complete(prompt).text)
-        if verdict is None:
-            return AnswerCheck(
-                status="unknown", cited_ids=ids, unknown_ids=unknown, uncited_sentences=uncited
-            )
-        claims = [str(c) for c in verdict.get("unsupported_claims") or [] if str(c).strip()]
-        supported = bool(verdict.get("supported")) and not claims and not unknown
-        return AnswerCheck(
-            status="ok" if supported else "unsupported",
-            cited_ids=ids,
-            unknown_ids=unknown,
-            uncited_sentences=uncited,
-            unsupported_claims=claims,
-        )
-
-    def _not_found(self, reason: str, latency: dict[str, float]) -> QueryResult:
-        return QueryResult(
-            status="not_found", answer=NOT_FOUND_MESSAGE, reason=reason, latency_ms=latency
-        )
 
     def query(
         self,
@@ -881,25 +709,30 @@ class DocQAEngine:
             latency["total"] = _elapsed_ms(total_start)
             return self._not_found("no_documents_matched", latency)
 
-        # Cheap pre-filter: if even the best semantic match is weak, skip the LLM call.
+        notes = self._missing_article_notes(question)
+
+        # Cheap pre-filter: if even the best semantic match is weak, skip the LLM call. A question
+        # that names an article the text lacks still goes to the LLM, which has a note to explain.
         mode = self.settings.retrieval_mode
         if (
             mode != "bm25"
+            and not notes
             and result.best_vector_score is not None
             and result.best_vector_score < self.settings.min_similarity
         ):
             latency["total"] = _elapsed_ms(total_start)
-            return self._not_found("low_similarity", latency)
+            return self._not_found("low_similarity", latency, f"{NOT_FOUND_MESSAGE} {SCOPE_NOTE}")
 
         generation_start = time.perf_counter()
         defense = self.settings.injection_defense
-        prompt = build_qa_prompt(question, result.chunks, defense=defense)
+        prompt = build_qa_prompt(question, result.chunks, defense=defense, notes=notes)
         answer = self.llm.complete(prompt).text.strip()
         latency["generation"] = _elapsed_ms(generation_start)
         latency["total"] = _elapsed_ms(total_start)
 
         if not answer or is_not_found_answer(answer):
-            return self._not_found("answer_not_in_context", latency)
+            # Keep the model's reason for refusing: "outside the Land Law", "no Điều 128".
+            return self._not_found("answer_not_in_context", latency, answer or NOT_FOUND_MESSAGE)
         if defense != "off":
             visible = [excerpt_text(c, defense) for c in result.chunks]
             answer, _ = strip_unknown_links(answer, visible)
@@ -957,5 +790,5 @@ class DocQAEngine:
 
 @lru_cache(maxsize=1)
 def get_engine() -> DocQAEngine:
-    """Process-wide engine shared by the ADK tools and the API."""
+    """Process-wide engine shared by the API and the CLI."""
     return DocQAEngine()

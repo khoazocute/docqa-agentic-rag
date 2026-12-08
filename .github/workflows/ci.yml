@@ -29,7 +29,7 @@ jobs:
       - name: NLTK data (sentence tokenizer used by the splitters)
         run: python -m nltk.downloader -q -d "$NLTK_DATA" stopwords punkt_tab
       - name: Lint
-        run: ruff check src tests agents ui scripts && ruff format --check src tests agents ui scripts
+        run: ruff check src tests ui && ruff format --check src tests ui
       - name: Test (offline, no API key needed)
         shell: bash
         run: |

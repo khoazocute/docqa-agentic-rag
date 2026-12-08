@@ -40,7 +40,7 @@ def build_embed_model(settings: Settings) -> BaseEmbedding:
         try:
             from llama_index.embeddings.ollama import OllamaEmbedding
         except ImportError as exc:  # pragma: no cover - optional dependency
-            raise ImportError("Install the 'ollama' extra: pip install -e .[ollama]") from exc
+            raise ImportError("pip install llama-index-embeddings-ollama") from exc
 
         return OllamaEmbedding(model_name=settings.embed_model, base_url=settings.ollama_base_url)
 
