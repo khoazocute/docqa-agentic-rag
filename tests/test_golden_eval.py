@@ -106,8 +106,31 @@ def test_parse_verdict_rejects_unusable_output(text):
 
 
 def test_retrieval_scores():
-    assert retrieval_scores({66, 69}, [10, 69, 66]) == {"hit": True, "recall": 1.0, "rr": 0.5}
-    assert retrieval_scores({66, 69}, [10, 11]) == {"hit": False, "recall": 0.0, "rr": 0.0}
+    assert retrieval_scores({66, 69}, [10, 69, 66]) == {
+        "hit": True,
+        "recall": 1.0,
+        "rr": 0.5,
+        "precision": 0.667,
+        "ndcg": 0.693,
+    }
+    assert retrieval_scores({66, 69}, [10, 11]) == {
+        "hit": False,
+        "recall": 0.0,
+        "rr": 0.0,
+        "precision": 0.0,
+        "ndcg": 0.0,
+    }
+
+
+def test_rank_quality_rewards_rank_and_caps_precision_by_gold_count():
+    from docqa.golden_eval import rank_quality
+
+    # One gold article ranked first: nDCG is perfect but precision@4 cannot exceed 1/4.
+    assert rank_quality({5}, [5, 1, 2, 3], 4) == {"precision": 0.25, "ndcg": 1.0}
+    # The same article ranked last is still a hit but scores lower in nDCG.
+    assert rank_quality({5}, [1, 2, 3, 5], 4) == {"precision": 0.25, "ndcg": 0.431}
+    # Only the first k articles count.
+    assert rank_quality({5}, [1, 2, 3, 4, 5], 4) == {"precision": 0.0, "ndcg": 0.0}
 
 
 # ------------------------------------------------------------------------------ scoring

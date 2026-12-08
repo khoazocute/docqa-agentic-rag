@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import statistics
 import time
@@ -124,12 +125,29 @@ def retrieved_articles(engine: DocQAEngine, question: str, k: int) -> list[int]:
     return articles[:k]
 
 
-def retrieval_scores(gold: set[int], got: list[int]) -> dict[str, Any]:
+def rank_quality(gold: set[int], got: list[int], k: int) -> dict[str, float]:
+    """Precision and nDCG at ``k`` for binary relevance (an article is gold or it is not).
+
+    Precision divides by ``k`` even when fewer articles came back, and a question with one gold
+    article cannot score above 1/k: read it as noise in the top-k, not as an accuracy.
+    """
+    top = got[:k]
+    relevant = [i for i, article in enumerate(top, start=1) if article in gold]
+    dcg = sum(1 / math.log2(i + 1) for i in relevant)
+    ideal = sum(1 / math.log2(i + 1) for i in range(1, min(len(gold), k) + 1))
+    return {
+        "precision": round(len(relevant) / k, 3),
+        "ndcg": round(dcg / ideal, 3) if ideal else 0.0,
+    }
+
+
+def retrieval_scores(gold: set[int], got: list[int], k: int | None = None) -> dict[str, Any]:
     ranks = [got.index(a) + 1 for a in gold if a in got]
     return {
         "hit": bool(ranks),
         "recall": round(len(gold & set(got)) / len(gold), 3),
         "rr": round(1.0 / min(ranks), 3) if ranks else 0.0,
+        **rank_quality(gold, got, k or len(got)),
     }
 
 
@@ -238,7 +256,7 @@ def evaluate_case(engine: DocQAEngine, judge_llm: LLM, case: GoldenCase, k: int)
     }
     if case.expected_behavior == "answer" and gold:
         got = retrieved_articles(engine, case.question, k)
-        row.update(retrieved=got, **retrieval_scores(set(gold), got))
+        row.update(retrieved=got, **retrieval_scores(set(gold), got, k))
 
     result = _with_retry(lambda: engine.query(case.question))
     row.update(
@@ -363,6 +381,9 @@ def retrieval_metrics(rows: list[dict[str, Any]], k: int) -> dict[str, Any]:
         f"hit@{k}": _rate(scored, "hit"),
         f"recall@{k}": _mean([r["recall"] for r in scored]),
         f"mrr@{k}": _mean([r["rr"] for r in scored]),
+        # Absent from rows saved before these metrics existed.
+        f"ndcg@{k}": _mean([r["ndcg"] for r in scored if "ndcg" in r]),
+        f"precision@{k}": _mean([r["precision"] for r in scored if "precision" in r]),
     }
 
 
@@ -461,13 +482,13 @@ def to_markdown(report: dict[str, Any]) -> str:
         "",
         f"## Retrieval (articles, top-{k}, cases that expect an answer)",
         "",
-        f"| Set | n | hit@{k} | recall@{k} | mrr@{k} |",
-        "|---|---|---|---|---|",
+        f"| Set | n | hit@{k} | recall@{k} | mrr@{k} | ndcg@{k} | precision@{k} |",
+        "|---|---|---|---|---|---|---|",
     ]
     for name, m in s["retrieval"].items():
         lines.append(
             f"| {name} | {m['n']} | {_pct(m[f'hit@{k}'])} | {_pct(m[f'recall@{k}'])} | "
-            f"{_pct(m[f'mrr@{k}'])} |"
+            f"{_pct(m[f'mrr@{k}'])} | {_pct(m[f'ndcg@{k}'])} | {_pct(m[f'precision@{k}'])} |"
         )
     lines += [
         "",
@@ -700,6 +721,8 @@ def _ablation_metrics(rows: list[dict[str, Any]], k: int) -> dict[str, Any]:
         f"hit@{k}": rate([r["rank"] is not None for r in rows]),
         f"recall@{k}": rate([r["recall"] for r in rows]),
         f"mrr@{k}": rate([1 / r["rank"] if r["rank"] else 0.0 for r in rows]),
+        f"ndcg@{k}": rate([r["ndcg"] for r in rows]),
+        f"precision@{k}": rate([r["precision"] for r in rows]),
     }
 
 
@@ -739,6 +762,7 @@ def retrieval_ablation(engine: DocQAEngine, cases: list[GoldenCase], k: int) -> 
                     "external": case.requires_external_sources,
                     "rank": min(ranks) if ranks else None,
                     "recall": len(gold & set(got)) / len(gold),
+                    **rank_quality(gold, got, k),
                 }
             )
         results[name] = {
@@ -767,14 +791,15 @@ def ablation_markdown(ablation: dict[str, Any]) -> str:
             "",
             f"## {title} (n = {first['n']})",
             "",
-            f"| Configuration | hit@1 | hit@{k} | recall@{k} | mrr@{k} |",
-            "|---|---|---|---|---|",
+            f"| Configuration | hit@1 | hit@{k} | recall@{k} | mrr@{k} | ndcg@{k} | precision@{k} |",
+            "|---|---|---|---|---|---|---|",
         ]
         for name, result in ablation["configs"].items():
             m = result[subset]
             lines.append(
                 f"| {name} | {_pct(m['hit@1'])} | {_pct(m[f'hit@{k}'])} | "
-                f"{_pct(m[f'recall@{k}'])} | {_pct(m[f'mrr@{k}'])} |"
+                f"{_pct(m[f'recall@{k}'])} | {_pct(m[f'mrr@{k}'])} | "
+                f"{_pct(m[f'ndcg@{k}'])} | {_pct(m[f'precision@{k}'])} |"
             )
     return "\n".join(lines) + "\n"
 

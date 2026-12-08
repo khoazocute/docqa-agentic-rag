@@ -6,6 +6,17 @@ A retrieval-augmented question-answering system for the Vietnamese **Land Law (L
 
 **Stack:** LlamaIndex · BGE-M3 on a local Ollama (embeddings) · Gemini (answers) · Qdrant · FastAPI · Streamlit · Docker Compose.
 
+## At a glance
+
+Article-level retrieval on 82 legal questions, hybrid search with exact article lookup against dense-only search (details in [Results](#results)):
+
+| Metric | Dense only | **System** |
+|---|---|---|
+| Hit@1 (right article ranked first) | 80.5% | **87.8%** |
+| nDCG@4 (ranking quality) | 81.9% | **89.3%** |
+| Hit@4 (right article in the top 4) | 90.2% | **95.1%** |
+| Recall@4 (share of the cited articles found) | 85.3% | **91.7%** |
+
 ## Contents
 
 - [Features](#features) · [How it works](#how-it-works) · [Results](#results) · [Quickstart](#quickstart)
@@ -65,12 +76,14 @@ Retrieval is scored at article level (is a cited article in the top 4?). **No LL
 
 On the 82 golden-set questions that expect an answer (`docqa golden-eval --retrieval-only`):
 
-| Configuration | Hit@1 | Hit@4 | Recall@4 | MRR@4 |
-|---|---|---|---|---|
-| BM25 | 80.5% | 93.9% | 88.6% | 86.3% |
-| Vector (BGE-M3) | 80.5% | 90.2% | 85.3% | 84.8% |
-| Hybrid (RRF) | 85.4% | 95.1% | 90.4% | 89.7% |
-| **Hybrid + exact lookup (the system)** | **87.8%** | **95.1%** | **91.7%** | **91.0%** |
+| Configuration | Hit@1 | Hit@4 | Recall@4 | MRR@4 | nDCG@4 | Precision@4 |
+|---|---|---|---|---|---|---|
+| BM25 | 80.5% | 93.9% | 88.6% | 86.3% | 84.2% | 26.5% |
+| Vector (BGE-M3) | 80.5% | 90.2% | 85.3% | 84.8% | 81.9% | 25.0% |
+| Hybrid (RRF) | 85.4% | 95.1% | 90.4% | 89.7% | 87.5% | 26.8% |
+| **Hybrid + exact lookup (the system)** | **87.8%** | **95.1%** | **91.7%** | **91.0%** | **89.3%** | **27.4%** |
+
+Precision@4 has a low ceiling here: most questions cite one or two articles, so at most 25–50% of the four returned articles can be gold. Read it as a comparison between configurations, not as an accuracy; nDCG@4 and MRR@4 say more about ranking quality.
 
 Hybrid search beats either retriever alone, and exact lookup adds most where the question names an article (Hit@1 86.7% → 93.3% on those 30 questions).
 
@@ -235,7 +248,7 @@ Changing the embedding model or a chunking setting triggers an automatic index r
 ## Development
 
 ```bash
-pytest                                    # 168 tests, offline: fake embeddings and LLM, no API key
+pytest                                    # 169 tests, offline: fake embeddings and LLM, no API key
 ruff check src tests ui && ruff format --check src tests ui
 ```
 
