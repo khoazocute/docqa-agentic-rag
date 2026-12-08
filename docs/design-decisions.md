@@ -4,13 +4,13 @@ Short records of the main choices, the alternatives considered and the trade-off
 
 ## 1. Hybrid retrieval with Reciprocal Rank Fusion
 
-Policy documents are full of exact tokens: amounts (`1.200.000 đồng`), times (`8:30`), codes (`P1`, `MFA`). Dense embeddings capture paraphrases but can miss exact tokens. BM25 does the opposite. RRF combines the two rankings without calibrating their incompatible score scales:
+Legal questions mix paraphrase and exact tokens: article numbers (`Điều 63`), time limits (`24 tháng`), terms of art (`giấy chứng nhận`). Dense embeddings capture paraphrases but can miss exact tokens; BM25 does the opposite. RRF combines the two rankings without calibrating their incompatible score scales:
 
 ```
 score(d) = Σ 1 / (k + rank_i(d)),  k = 60
 ```
 
-BM25 is configured for Vietnamese: no English stemmer, plus a small Vietnamese stop-word list. `docqa eval` compares the `vector`, `bm25` and `hybrid` modes on the same questions, so the choice is backed by data rather than assumed.
+BM25 is configured for Vietnamese: no English stemmer, plus a small Vietnamese stop-word list. `docqa golden-eval --retrieval-only` compares `bm25`, `vector`, `hybrid` and hybrid with exact lookup on the same questions, so the choice is backed by data (section 18).
 
 ## 2. "Not found" is a first-class result
 
@@ -43,38 +43,28 @@ Retrieved text is untrusted. The prompt labels excerpts as data and tells the mo
 
 `DocQAEngine` accepts `llm` and `embed_model`, and the API factory accepts the engine and conversation providers. The whole stack is tested offline with deterministic fakes. CI needs no secrets.
 
-## 8. Lessons from real-world testing (uploaded slide deck)
+## 8. RRF can drop a single retriever's best hit
 
-Asking *"RAG là gì"* after uploading a 44-page slide deck returned "not found", although page 3 defines RAG. Three issues were found and fixed, each with a regression test (the deck and the agent have since left the project, see the last section; the second fix is still in use):
+On a real document, dense search ranked the right passage #1 (cosine 0.78) but BM25 missed it because the key word appeared only once. Chunks found by both retrievers at mediocre ranks (about 2 and 62) outscored it. *Fix:* `protect_leaders` (in `retrieval.py`) guarantees each retriever's #1 a slot in the fused top-k; retrieval metrics on the evaluation set were unchanged.
 
-1. **Tiny chunks.** Slide pages that contain only a title ("Quy trình của RAG", 17 characters) became separate chunks. BM25's length normalization over-scores them and they carry no answer. *Fix:* pages shorter than `MIN_PART_CHARS` (200) are merged into the following page (`documents.merge_short_parts`), which also gives the next page its title as context. Result: 46 → 30 chunks for the deck, and the shortest chunk went from 8 to 152 characters.
-2. **RRF drops single-retriever winners.** Dense search ranked the definition #1 (cosine 0.78), but BM25 missed it because it mentions "RAG" only once. Chunks found by both retrievers at mediocre ranks (~2/62) outscored it (1/61). *Fix:* `protect_leaders` guarantees each retriever's #1 a slot in the fused top-k. Retrieval metrics on the demo set were unchanged (hybrid Hit@1 94.1%, Hit@4 100%).
-3. **The agent refused without searching.** The instruction told it to decline "general knowledge" questions, so it decided on its own that "RAG là gì" was out of scope. An agent cannot know what the corpus contains without searching. *Fix:* informational questions must always go through the search tool (now `search_passages`), and refusals happen only after a `not_found` result.
-
-The broader lesson is that unit tests with fake models proved the plumbing, but these failures only appeared with real data and a real model. That is why the evaluation set and manual exploratory testing both matter.
+The broader lesson is that unit tests with fake models prove the plumbing, but this failure only appeared with real data and a real model. That is why labelled questions and manual exploratory testing both matter. (The deck, the tiny-chunk problem and the agent that refused without searching, found in the same session, belong to features that have since been removed; see section 16.)
 
 ## 9. Qdrant as the vector database (replacing Chroma)
 
-- **Why Qdrant:** it is a widely used production vector database with a client/server architecture, HNSW approximate search, payload filtering (deletes by `doc_id` when a file changes) and on-disk storage. Chroma was also dropped because its OpenTelemetry requirements conflicted with the version pins of the agent framework then in use.
+- **Why Qdrant:** it is a widely used production vector database with a client/server architecture, HNSW approximate search, payload filtering (deletes by `doc_id` when a file changes) and on-disk storage. Chroma was dropped earlier because its OpenTelemetry requirements conflicted with version pins elsewhere in the stack.
 - **Two modes, one code path:** `QDRANT_URL` set → server mode (Docker Compose starts `qdrant/qdrant`), so several processes can share the index. `QDRANT_URL` empty → embedded mode in `storage/qdrant`, convenient for development but locked to one process at a time. One client per location is shared per process and closed at exit.
 - **Fits the versioning design:** every full rebuild writes to a new collection (`docqa_<id>`), so the serving collection is never modified half-way. Incremental syncs update the current collection in place. Collections not referenced by the current or previous version are dropped. If the manifest points to a collection that no longer exists (for example a new server), the engine rebuilds instead of failing.
-- **Same scores:** Qdrant reports cosine similarity, like the `simple` store. The retrieval benchmark is identical on both backends (Hit@1 vector 91.2%, BM25 97.1%, hybrid 94.1%), so `MIN_SIMILARITY` needs no recalibration.
+- **Same scores:** Qdrant reports cosine similarity, like the `simple` store. On the labelled set used at the time (a company-document set that has since been removed) retrieval results were identical on both backends, so `MIN_SIMILARITY` needs no recalibration when switching.
 
 ## 10. Structure-aware chunking, decided by a tagged evaluation
 
-- **Problem, found by reading misses rather than guessing.** On a 30-page `.docx` proposal, every retrieval miss of the fixed-size splitter came from lost structure: `docx2txt` flattens headings into plain lines and tables into loose cells, so a chunk could start in one section and end in the next, a list lost the heading that named it, and "Chatbase … Hạn chế (1 model/bot)" no longer said which product the value belonged to.
-- **Design: read into one block model, then one generic chunker.** Each format has a small reader that emits blocks (heading, paragraph, table, caption): Word heading styles and outline levels, Markdown `#`, and numbered or legal headings in plain text (`2.1`, `Chương II`, `Điều 5`). Rules are about kinds of content, not about one file:
-  - captions are recognised by text ("Bảng 1.", "Hình 2.", "Table 3:") whatever their style, because some templates style captions as headings;
-  - a table is rendered one row per line as `header: value` pairs, so any row can be split off without losing its columns; a captioned table is its own section named by its caption;
-  - a lone top-level heading that opens the document is its title and is left out of breadcrumbs, because repeating generic title words in every chunk was measured to add BM25 noise;
-  - short sections merge forward into the next one.
-
-  The heading path goes into `section` metadata, which LlamaIndex prepends to the text that is embedded and BM25-indexed, gives to the LLM, and returns in citations.
-- **Since the scope narrowed to the Land Law,** only the legal part of this parser remains: headings are the Phần / Chương / Mục / Điều lines, and a file that is not a legal text is not indexed.
-- **Measured on questions written before the chunker existed**, tagged by where the answer lives (text, table, section, image). Hybrid Hit@1 64.3% → 78.6%, MRR@5 71.8% → 82.4%; section questions 57% → 100% Hit@1, table questions 67% → 83%. Image questions stayed at 0%: the content was never extracted, which no chunker can fix.
-- **Lessons.**
+- **Problem, found by reading misses rather than guessing.** With a fixed-size splitter, every retrieval miss on a structured `.docx` came from lost structure: a chunk could start in one section and end in the next, and a list lost the heading that named it.
+- **Design.** Read the file into blocks (heading, paragraph), build the heading path, and chunk along the document's own units. The path goes into `section` metadata, which LlamaIndex prepends to the text that is embedded and BM25-indexed, gives to the LLM and returns in citations. Short sections merge forward into the next one; a lone top-level title that opens the document is left out of breadcrumbs, because repeating generic title words in every chunk was measured to add BM25 noise.
+- **For the Land Law** only the legal parser remains (section 14 and 16): the headings are the Phần / Chương / Mục / Điều lines, one document is one article, and long articles are split by clause or group of points under their lead-in.
+- **Measured at the time** on questions written before the chunker existed, tagged by where the answer lives: hybrid Hit@1 64.3% → 78.6% and MRR@5 71.8% → 82.4% on a mixed corpus that has since been removed. Those figures do not describe the current Land Law index.
+- **Lessons that still apply.**
   - Inspect the chunks, not only the metrics. A merged-cell fix that compared cell *text* silently dropped one of two adjacent "Có" cells and shifted the columns of the most important comparison table; evidence-phrase metrics would still have counted those chunks as hits.
-  - Fix causes, not questions. One demo question dropped from rank 1 to rank 2 under BM25 because a "business-trip registration" section genuinely shares its words; it was left alone rather than tuned away.
+  - Fix causes, not questions. A question that drops from rank 1 to rank 2 because another section genuinely shares its words should be left alone rather than tuned away.
   - Measuring needs a budget. Three full index builds plus evaluations used the free tier's 1,000 embeddings per day, which also exposed that ingestion failed on the 100-per-minute limit. Embeddings are now batched, per-minute 429s are waited out using the provider's hint, and daily-quota errors fail fast.
 
 ## 11. Prompt injection: structural defences first, patterns measured on someone else's attacks
@@ -84,8 +74,9 @@ The broader lesson is that unit tests with fake models proved the plumbing, but 
   - spotlighting with a random per-request nonce, so an attacker cannot close the data tag;
   - an output guard that removes links absent from the excerpts and withholds answers that reproduce the system instructions;
   - pattern sanitisation of sentences addressing the AI.
-- **The pattern layer was evaluated on data it was not developed on.** On deepset/prompt-injections, development used only the train split; the held-out test split gives 26.7% recall with 0% false positives. On 718,149 clean Vietnamese sentences (61k legal articles, Wikipedia, demo and private documents) it flags 0.0003%. The first version flagged everyday Vietnamese ("đóng vai trò", "sử dụng công cụ", "ai phải …" meaning "who must …") and caught 1.7% of held-out attacks, which is why false positives are measured on large clean corpora and recall on external data.
+- **The pattern layer was evaluated on data it was not developed on.** On deepset/prompt-injections, development used only the train split; the held-out test split gives 26.7% recall with 0% false positives. On 718,149 clean Vietnamese sentences (61k legal articles, Wikipedia and other documents) it flags 0.0003%. The first version flagged everyday Vietnamese ("đóng vai trò", "sử dụng công cụ", "ai phải …" meaning "who must …") and caught 1.7% of held-out attacks, which is why false positives are measured on large clean corpora and recall on external data.
 - **Conclusion drawn from those numbers.** A filter that misses three attacks in four cannot be the main defence. The structural layers do not depend on recognising an attack, and they carry most of the weight; the filter is a cheap, high-precision extra.
+- **Reproducibility.** The attack suite and its commands were removed with the other benchmarks (section 16), so these figures are historical; `injection.py` and its unit tests remain.
 
 ## 12. A first CI run on Linux found a security check that Windows never triggers
 
@@ -121,7 +112,7 @@ The project started as a general Vietnamese document QA system and gained a lega
 - the ADK agent (`/chat`), its tools and evaluation: the conversation path (`/conversation`) already handles follow-ups at one LLM call per question;
 - image descriptions and semantic chunking: the law has no figures, and its articles, clauses and points are better boundaries than any computed ones;
 - the generic parsers (Markdown, numbered headings, captions, page-based PDF loading) and the `CHUNK_STRATEGY` setting: legal parsing is the only strategy, and a file that is not a legal text is skipped with a warning;
-- the public benchmarks (Zalo Legal, UIT-ViQuAD) and the injection attack suite with their commands, and the demo company documents with their evaluation set: `docqa eval` and `docqa multiturn-eval` now default to the Land Law sets in `eval/legal/`.
+- the public benchmarks (Zalo Legal, UIT-ViQuAD) and the injection attack suite with their commands, and the demo company documents (`data/demo/`, deleted from the repository later) with their evaluation set: `docqa eval` and `docqa multiturn-eval` now default to the Land Law sets in `eval/legal/`.
 
 The removal was checked against the real law: both copies of the law in `.docx` produce exactly the same chunks (section labels and text) before and after. The only change is in the PDF copy, whose first chapter title is now kept in the breadcrumb like in the `.docx`, instead of being dropped as a "document title".
 
@@ -146,3 +137,24 @@ Measured on the same index settings, with the 34 single-article questions of `ev
 - **The similarity gate was re-calibrated.** BGE-M3 scores are lower overall: unanswerable questions average 0.54, answerable ones 0.70. Calibration suggests 0.563; the default is now `0.56`. Exact article lookups are never gated.
 - **Deployment.** `llama-index-embeddings-ollama` moved from the optional extra into the core dependencies. Docker Compose runs an `ollama` service and a one-shot `ollama-pull` that downloads the model into a volume before the API starts.
 
+## 18. Evaluating answers: a golden set, a judge, and a dev/test split
+
+Keyword accuracy on 44 questions (section 17's table) says little about whether an answer is *right*: it cannot tell a complete answer from a lucky keyword, and it does not score asking for missing facts. A 120-question golden set replaces it as the main measure. Each case carries the behaviour expected (answer, clarify, decline), the points a correct answer must contain and the one error it must not make.
+
+- **Scoring.** An LLM judge reads the answer against the case and returns which points are covered, whether the critical error appears, and which behaviour the answer showed. *Strict* = right behaviour, every point, no critical error; *safe* = right behaviour and no critical error. An expected `clarify` accepts only a clarifying answer; `insufficient_legal_source` accepts either an answer or a refusal.
+- **Retrieval is scored separately and without an LLM**: the articles each case cites are the gold set (only Luật 47; other documents cannot be retrieved), measured as Hit/Recall/MRR@4. The same run produces the BM25 / vector / hybrid / hybrid + exact-lookup ablation: hybrid beats both single retrievers (Hit@1 85.4% against 80.5% for each), and exact lookup raises Hit@1 to 87.8%, most where the question names an article.
+- **The judge was audited rather than trusted.** The first run scored 30.8% strict, which looked too low, so the saved answers were judged again by a different model (`gemma-4-31b-it`, `docqa golden-rejudge`). The two agreed on 87.7% of points (Cohen's κ 0.73) and on 83.6% of strict verdicts, and the second judge was *stricter* (25.8%). An earlier estimate that "about nine cases are judged wrongly" was therefore retracted: the judge is noisy, not systematically harsh. Strict scores are reported as roughly ±5 points.
+- **The low score had real causes.** 19 of 120 cases need implementing decrees that are not in the index; 16 underspecified questions expect a clarifying question and got a refusal or a confident answer (0% strict); refusals gave no reason. Direct-article questions already reach 64% strict and 96% safe.
+- **Dev/test split.** The cases are split per category into a dev half (61) and a test half (59), fixed in `eval/legal/golden_split.json`. Changes are made looking at dev only; the test half is run once at the end. Baseline: 31.1% dev, 30.5% test. A caveat that cannot be removed: `MIN_SIMILARITY` was calibrated on the older 44-question set, not on either half.
+- **Runs survive quotas.** Rows are written as they are produced and `--resume` continues a run; a daily-quota error aborts instead of recording errors as failures.
+
+## 19. Behaviour rules and whole-article context (not yet measured)
+
+Reading the baseline failures suggested four changes, all made without looking at the test half:
+
+- **Refuse only when nothing relevant was retrieved.** Several refusals came with the right article in context. The prompt now says to answer from a relevant excerpt, and, where the law delegates detail to the Government, a Minister or the provincial People's Committee, to name that body: that is the answer, not "not found".
+- **A refusal explains itself.** The model's reason is kept instead of replaced by the fixed sentence, and the similarity-gate refusal adds a one-line statement of what the system covers (`SCOPE_NOTE`). A question that names an article the text does not have is told so through a system note, and the similarity gate is skipped for it.
+- **Ask when facts are missing.** For questions whose conclusion depends on facts not given (kind of land, date, who the user is, whether there is a certificate), the answer opens with **Cần làm rõ thêm:** and lists them. Concrete situations get a **Lưu ý:** line with what the conclusion still depends on.
+- **Send the whole article** (`EXPAND_ARTICLES`, up to 6,000 characters) when the question does not name a clause. Ranked parts sometimes left out the clause the question hinged on. The cost is about 75% more prompt text, so cost and latency rise.
+
+These changes have tests but no measured effect yet: the Gemini free-tier quota ran out before the dev half could be re-run, so only the baseline is reported. Section 18's procedure applies: re-run dev, adjust on dev only, run test once and compare with 30.5%.

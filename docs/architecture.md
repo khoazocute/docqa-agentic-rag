@@ -9,9 +9,10 @@
 | Engine | `src/docqa/engine.py` | Single facade for ingestion, retrieval and answering; thread-safe; process-wide singleton via `get_engine()` |
 | Legal references | `src/docqa/legal.py` | Parses "Điều 63 khoản 2" in questions and section labels; renders citations |
 | Retrieval | `src/docqa/retrieval.py` | `HybridRetriever` (LlamaIndex `BaseRetriever`): vector + BM25 + Reciprocal Rank Fusion |
-| Generation | `src/docqa/prompts.py`, `src/docqa/injection.py` | Numbered-context prompt in the legal answer style, refusal detection, citation parsing, injection defences |
+| Generation | `src/docqa/prompts.py`, `src/docqa/injection.py` | Numbered-context prompt (answer style and behaviour rules), refusal detection, citation parsing, injection defences |
 | Ingestion | `src/docqa/documents.py`, `src/docqa/structure.py` | Legal parsing (Phần / Chương / Mục / Điều, clauses, points), stable ids, failure isolation |
 | Persistence | `src/docqa/storage.py` | Versioned index folders, atomic `CURRENT` pointer, Qdrant collections (server or embedded), cleanup |
+| Evaluation | `src/docqa/evaluation.py`, `src/docqa/golden_eval.py`, `src/docqa/multiturn_eval.py` | Labelled-set and golden-set evaluation (LLM judge, dev/test split, re-judging, retrieval ablation), follow-up retrieval |
 | Config | `src/docqa/config.py`, `src/docqa/providers.py` | Env-based settings; BGE-M3 embeddings via Ollama (default), Gemini, or offline hashing; Gemini or Ollama for answers |
 
 ## Query path
@@ -27,10 +28,14 @@ question (+ session_id)
             │    └─ hybrid        vector top-8 ┐
             │                     bm25  top-8  ┴─ RRF → 3 × top-k chunks (+ best cosine score)
             │                     (BM25 over one chapter/article when the UI filter is set)
-            ├─ group by article   top-k articles, matched parts merged in reading order
-            ├─ similarity gate    best cosine < MIN_SIMILARITY → not_found (skipped for exact hits)
-            ├─ LLM.complete       numbered excerpts, cite [n] or [n:khoản.điểm], refuse when unsupported
-            └─ post-process       refusal → not_found; output guard; sources with article, clauses,
+            ├─ group by article   top-k articles; matched parts merged in reading order, or the whole
+            │                     article (≤ 6000 chars) when EXPAND_ARTICLES and no clause is named
+            ├─ notes              "Điều 128 does not exist in the text" when the question names a missing article
+            ├─ similarity gate    best cosine < MIN_SIMILARITY → not_found + scope note
+            │                     (skipped for exact hits and when a note exists)
+            ├─ LLM.complete       numbered excerpts, cite [n] or [n:khoản.điểm]; answer, ask for missing
+            │                     facts, or refuse with a reason (BEHAVIOR_RULES)
+            └─ post-process       refusal → not_found (the model's explanation is kept); output guard; sources with article, clauses,
                                   citation ("Điều 63, Khoản 2"); latency per stage
        └─ focus_after_turn + store the turn (question, standalone question, answer, citations)
 ```
