@@ -1,0 +1,31 @@
+FROM python:3.13-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    DATA_DIR=/app/deploy/corpus \
+    STORAGE_DIR=/app/storage \
+    NLTK_DATA=/app/nltk_data \
+    EMBED_PROVIDER=google \
+    EMBED_MODEL=gemini-embedding-2 \
+    LLM_MODEL=gemini-3.5-flash-lite \
+    VECTOR_STORE=qdrant \
+    RETRIEVAL_MODE=hybrid \
+    AUTO_SYNC=false \
+    OPENBLAS_NUM_THREADS=1 \
+    OMP_NUM_THREADS=1
+
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install -r requirements.txt \
+    && python -m nltk.downloader -q -d /app/nltk_data stopwords punkt_tab
+COPY pyproject.toml README.md ./
+COPY src ./src
+COPY deploy/corpus ./deploy/corpus
+COPY deploy/start-demo.sh ./deploy/start-demo.sh
+RUN pip install --no-deps . \
+    && useradd --create-home appuser \
+    && mkdir -p /app/storage \
+    && chown -R appuser /app
+USER appuser
+CMD ["sh", "deploy/start-demo.sh"]
